@@ -6,13 +6,20 @@
 //!               --project <name> --camera <id> --roll <id> [--date YYYYMMDD] [--day Day01]
 //!               [--dit <name>] [--algo xxh64] [--min-copies 2] [--source-verify]
 //!               [--report] [--pdf] [--kind <dir>=ssd|hdd|network]
+//!               [--skip-proxies] [--media all|video|photo] [--only-new]
+//!               [--date-from YYYYMMDD] [--date-to YYYYMMDD]
+//!               [--rename "{roll}_{orig}"] [--flat]
 //! rollvault-cli resume <job-id>
 //! rollvault-cli verify <roll-folder>   (re-check a copy against its ASC MHL)
+//! rollvault-cli check <file-or-folder> (look for damaged / interrupted clips)
+//! rollvault-cli search <words…>        (find clips in every offloaded roll)
+//! rollvault-cli day-report --project <name> --date YYYYMMDD [--pdf]
 
 use rollvault_core::darwin_io::AlignedBuf;
 use rollvault_core::hashing::HashAlgo;
 use rollvault_core::job::{DestRequest, Engine, EngineConfig, JobRequest, Tier, human_bytes};
 use rollvault_core::preset::{self, RollMeta};
+use rollvault_core::selection::{FileFilter, FolderLayout, MediaFilter, NamingRule};
 use rollvault_core::volumes::DeviceKind;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,9 +28,27 @@ use std::time::{Duration, Instant};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  rollvault-cli volumes\n  rollvault-cli hash <file> [--algo xxh64]\n  rollvault-cli offload --source <card> --primary <dir>... [--cascade <dir>...] --project P --camera C --roll R [options]\n  rollvault-cli resume <job-id>\n  rollvault-cli verify <roll-folder>"
+        "usage:\n  rollvault-cli volumes\n  rollvault-cli hash <file> [--algo xxh64]\n  rollvault-cli offload --source <card> --primary <dir>... [--cascade <dir>...] --project P --camera C --roll R [options]\n  rollvault-cli resume <job-id>\n  rollvault-cli verify <roll-folder>\n  rollvault-cli check <file-or-folder>\n  rollvault-cli search <words...>\n  rollvault-cli day-report --project P --date YYYYMMDD [--pdf]"
     );
     std::process::exit(2)
+}
+
+/// `--key value` options (repeatable) and `--flag` switches.
+fn parse_options(args: &[String]) -> (HashMap<String, Vec<String>>, Vec<String>) {
+    const FLAGS: [&str; 7] = ["source-verify", "report", "pdf", "yes", "skip-proxies", "only-new", "flat"];
+    let mut opts: HashMap<String, Vec<String>> = HashMap::new();
+    let mut flags = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let Some(key) = a.strip_prefix("--") else { usage() };
+        if FLAGS.contains(&key) {
+            flags.push(key.to_string());
+        } else {
+            let Some(v) = it.next() else { usage() };
+            opts.entry(key.to_string()).or_default().push(v.clone());
+        }
+    }
+    (opts, flags)
 }
 
 fn data_dir() -> PathBuf {
@@ -151,25 +176,9 @@ fn main() {
             }
         }
         "offload" => {
-            let mut opts: HashMap<String, Vec<String>> = HashMap::new();
-            let mut flags: Vec<String> = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                let a = &args[i];
-                if !a.starts_with("--") {
-                    usage();
-                }
-                let key = a.trim_start_matches("--").to_string();
-                if matches!(key.as_str(), "source-verify" | "report" | "pdf" | "yes") {
-                    flags.push(key);
-                    i += 1;
-                } else {
-                    let Some(v) = args.get(i + 1) else { usage() };
-                    opts.entry(key).or_default().push(v.clone());
-                    i += 2;
-                }
-            }
+            let (opts, flags) = parse_options(&args[1..]);
             let one = |k: &str| opts.get(k).and_then(|v| v.first().cloned());
+            let flag = |k: &str| flags.iter().any(|f| f == k);
             let kinds: HashMap<String, DeviceKind> = opts
                 .get("kind")
                 .map(|v| {
@@ -210,12 +219,28 @@ fn main() {
                 report_template: preset::DEFAULT_REPORT_TEMPLATE.into(),
                 algo: one("algo").and_then(|a| HashAlgo::from_name(&a)).unwrap_or(HashAlgo::Xxh64),
                 min_copies: one("min-copies").and_then(|v| v.parse().ok()).unwrap_or(2),
-                source_verify: flags.iter().any(|f| f == "source-verify"),
-                generate_report: flags.iter().any(|f| f == "report"),
-                report_pdf: flags.iter().any(|f| f == "pdf"),
+                source_verify: flag("source-verify"),
+                generate_report: flag("report"),
+                report_pdf: flag("pdf"),
                 branding: Default::default(),
                 location: String::new(),
-                confirm_repeat_card: flags.iter().any(|f| f == "yes"),
+                confirm_repeat_card: flag("yes"),
+                filter: FileFilter {
+                    skip_proxies: flag("skip-proxies"),
+                    media: match one("media").as_deref() {
+                        None | Some("all") => MediaFilter::All,
+                        Some("video") => MediaFilter::Video,
+                        Some("photo") => MediaFilter::Photo,
+                        Some(_) => usage(),
+                    },
+                    only_new: flag("only-new"),
+                    date_from: one("date-from").unwrap_or_default(),
+                    date_to: one("date-to").unwrap_or_default(),
+                },
+                naming: NamingRule {
+                    layout: if flag("flat") { FolderLayout::Flat } else { FolderLayout::Keep },
+                    template: one("rename").unwrap_or_default(),
+                },
             };
             let e = engine();
             let pf = e.preflight(&req);
@@ -229,6 +254,9 @@ fn main() {
             );
             for w in &pf.warnings {
                 println!("WARN:  {w}");
+            }
+            for r in &pf.rename_preview {
+                println!("NAME:  {} -> {}", r.from, r.to);
             }
             match e.start(req) {
                 Ok(id) => std::process::exit(follow(&e, &id)),
@@ -276,6 +304,90 @@ fn main() {
                         println!("ASC MHL: {m}");
                     }
                     std::process::exit(if out.ok() { 0 } else { 1 });
+                }
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "check" => {
+            let Some(target) = args.get(1) else { usage() };
+            let root = PathBuf::from(target);
+            let (base, files) = if root.is_file() {
+                let parent = root.parent().map(PathBuf::from).unwrap_or_default();
+                let md = std::fs::metadata(&root).unwrap_or_else(|e| {
+                    eprintln!("ERROR: {e}");
+                    std::process::exit(1)
+                });
+                let rel = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let t = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+                (parent, vec![rollvault_core::scan::SourceFile { rel, size: md.len(), mtime: t, atime: t, dest: None }])
+            } else {
+                match rollvault_core::scan::scan_source(&root) {
+                    Ok(s) => (root.clone(), s.files),
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        std::process::exit(1)
+                    }
+                }
+            };
+            let mut issues = rollvault_core::integrity::card_level_issues(&files);
+            let mut checked = 0usize;
+            for f in files.iter().filter(|f| rollvault_core::integrity::is_bmff(&f.rel)) {
+                checked += 1;
+                match rollvault_core::integrity::check_file(&base.join(&f.rel), f) {
+                    Ok(Some(i)) if !issues.iter().any(|x| x.rel == i.rel) => issues.push(i),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("cannot read {}: {e}", f.rel),
+                }
+            }
+            for i in &issues {
+                println!("DAMAGED: {}  ({:?}) {}", i.rel, i.kind, i.detail);
+            }
+            println!("{checked} MP4/MOV file(s) checked, {} problem(s)", issues.len());
+            std::process::exit(if issues.is_empty() { 0 } else { 1 });
+        }
+        "search" => {
+            let query = args[1..].join(" ");
+            if query.trim().is_empty() {
+                usage();
+            }
+            let e = engine();
+            let hits = e.search_clips(&query, 200);
+            for h in &hits {
+                let copies: Vec<String> = h
+                    .copies
+                    .iter()
+                    .map(|c| format!("{}{}", c.volume_name, if c.online { " (online)" } else { "" }))
+                    .collect();
+                println!(
+                    "{:<28} {:>10}  {} / {} / {} / {}  [{}]",
+                    h.name,
+                    human_bytes(h.size),
+                    h.meta.project_name,
+                    h.meta.shoot_day,
+                    h.meta.camera_id,
+                    h.meta.roll_id,
+                    copies.join(", ")
+                );
+            }
+            println!("{} match(es)", hits.len());
+        }
+        "day-report" => {
+            let (opts, flags) = parse_options(&args[1..]);
+            let one = |k: &str| opts.get(k).and_then(|v| v.first().cloned()).unwrap_or_else(|| usage());
+            match engine().build_day_report(&one("project"), &one("date"), &Default::default(), flags.iter().any(|f| f == "pdf")) {
+                Ok(r) => {
+                    for w in &r.warnings {
+                        println!("WARN:  {w}");
+                    }
+                    for p in &r.written {
+                        println!("REPORT: {p}");
+                    }
+                    if let Some(p) = &r.pdf {
+                        println!("PDF:    {p}");
+                    }
                 }
                 Err(e) => {
                     eprintln!("ERROR: {e}");

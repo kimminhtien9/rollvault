@@ -1,8 +1,11 @@
 import {
+  ArrowRight,
+  BookmarkPlus,
   CircleCheckBig,
   CircleX,
   Clapperboard,
   Eject,
+  FileVideo,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -19,10 +22,10 @@ import {
   X,
 } from "lucide-react";
 import { useState } from "react";
-import type { Algo, DestCheck, Kind, Preflight, Tier, VolumeInfo } from "../types";
-import type { Project, Settings } from "../lib/settings";
-import { ALGOS, KIND_LABEL, newProject } from "../lib/settings";
-import { bytes, inputToYmd, ymdToInput } from "../lib/format";
+import type { Algo, DestCheck, FileFilter, Kind, MediaFilter, NamingRule, Preflight, Tier, VolumeInfo } from "../types";
+import type { Preset, Project, Settings } from "../lib/settings";
+import { ALGOS, KIND_LABEL, NAME_TOKENS, filterActive, namingActive, newProject } from "../lib/settings";
+import { basename, bytes, inputToYmd, todayYmd, ymdToInput } from "../lib/format";
 import { useI18n } from "../i18n";
 import { Button, Field, IconButton, Pill, Segmented, Step, Switch, UsageBar } from "./ui";
 
@@ -161,11 +164,16 @@ export function RollStep(props: {
   onSettings: (patch: Partial<Settings>) => void;
   onProject: (patch: Partial<Project>) => void;
   onSwitchProject: (id: string) => void;
+  onDeleteProject: (project: Project) => void;
   onCamera: (camera: string) => void;
   onRoll: (roll: string) => void;
+  onApplyPreset: (preset: Preset) => void;
+  onSavePreset: () => void;
+  onDeletePreset: (preset: Preset) => void;
 }) {
   const { t } = useI18n();
   const { settings: s, project: p } = props;
+  const activePreset = s.presets.find((x) => x.id === p.presetId) ?? null;
   const [showOptions, setShowOptions] = useState(false);
   const cameras = Object.keys(p.cameras).sort();
   const algo = ALGOS.find((a) => a.id === s.algo);
@@ -173,11 +181,6 @@ export function RollStep(props: {
   const addProject = () => {
     const np = newProject(t.newProjectName);
     props.onSettings({ projects: [...s.projects, np], activeProjectId: np.id });
-  };
-  const removeProject = () => {
-    if (s.projects.length <= 1 || !window.confirm(t.confirmDeleteProject(p.projectName))) return;
-    const rest = s.projects.filter((x) => x.id !== p.id);
-    props.onSettings({ projects: rest, activeProjectId: rest[0].id });
   };
 
   return (
@@ -197,7 +200,38 @@ export function RollStep(props: {
             <Plus size={15} aria-hidden="true" />
           </IconButton>
           {s.projects.length > 1 && (
-            <IconButton label={t.deleteProject} onClick={removeProject} tone="danger">
+            <IconButton label={t.deleteProject} onClick={() => props.onDeleteProject(p)} tone="danger">
+              <Trash size={14} aria-hidden="true" />
+            </IconButton>
+          )}
+        </div>
+
+        <div className="flex items-end gap-1">
+          <Field label={t.preset} className="min-w-0 flex-1" htmlFor="rv-preset">
+            <select
+              id="rv-preset"
+              className="field"
+              value={activePreset?.id ?? ""}
+              onChange={(e) => {
+                const preset = s.presets.find((x) => x.id === e.target.value);
+                if (preset) props.onApplyPreset(preset);
+              }}
+            >
+              <option value="" disabled={!!activePreset}>
+                {t.presetNone}
+              </option>
+              {s.presets.map((x) => (
+                <option key={x.id} value={x.id}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <IconButton label={t.presetSave} onClick={props.onSavePreset}>
+            <BookmarkPlus size={15} aria-hidden="true" />
+          </IconButton>
+          {activePreset && (
+            <IconButton label={t.presetDelete} onClick={() => props.onDeletePreset(activePreset)} tone="danger">
               <Trash size={14} aria-hidden="true" />
             </IconButton>
           )}
@@ -303,6 +337,158 @@ export function RollStep(props: {
           </div>
         )}
       </div>
+    </Step>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Step 4: which files and what to call them
+// ---------------------------------------------------------------------------
+
+export function FilesStep(props: {
+  filter: FileFilter;
+  naming: NamingRule;
+  preflight: Preflight | null;
+  onFilter: (f: FileFilter) => void;
+  onNaming: (n: NamingRule) => void;
+}) {
+  const { t } = useI18n();
+  const f = props.filter;
+  const n = props.naming;
+  const fOn = filterActive(f);
+  const nOn = namingActive(n);
+  const [open, setOpen] = useState(fOn || nOn);
+  const pf = props.preflight;
+  const setF = (patch: Partial<FileFilter>) => props.onFilter({ ...f, ...patch });
+  const setN = (patch: Partial<NamingRule>) => props.onNaming({ ...n, ...patch });
+  const addToken = (tok: string) => {
+    const cur = n.template.trim();
+    const sep = cur && !/[_\-. ]$/.test(cur) ? "_" : "";
+    setN({ template: `${cur}${sep}{${tok}}` });
+  };
+  const summary = [fOn ? t.filterOn : null, nOn ? t.namingOn : null].filter(Boolean).join(" · ") || t.filesSummaryAll;
+  return (
+    <Step
+      n={4}
+      done
+      title={t.stepFiles}
+      icon={<FileVideo size={15} className="text-warn-ink" aria-hidden="true" />}
+      actions={
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className={`flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-[12px] font-semibold ${fOn || nOn ? "text-warn-ink" : "text-muted hover:text-ink"}`}
+        >
+          {summary} <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+        </button>
+      }
+    >
+      {open && (
+        <div className="space-y-4">
+          <section className="space-y-2.5">
+            <h4 className="eyebrow !text-[10.5px]">{t.filterTitle}</h4>
+            <div title={t.mediaHint}>
+              <Segmented<MediaFilter>
+                ariaLabel={t.filterTitle}
+                value={f.media}
+                onChange={(media) => setF({ media })}
+                options={[
+                  { value: "all", label: t.mediaAll },
+                  { value: "video", label: t.mediaVideo, active: "bg-warn-soft text-warn-ink" },
+                  { value: "photo", label: t.mediaPhoto, active: "bg-warn-soft text-warn-ink" },
+                ]}
+              />
+            </div>
+            <Switch checked={f.skip_proxies} onChange={(v) => setF({ skip_proxies: v })} label={t.skipProxies} hint={t.skipProxiesHint} />
+            <Switch checked={f.only_new} onChange={(v) => setF({ only_new: v })} label={t.onlyNew} hint={t.onlyNewHint} />
+            <div>
+              <span className="mb-1 block text-[12px] font-medium text-muted">{t.dateRange}</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  aria-label={`${t.dateRange} ${t.dateFrom}`}
+                  type="date"
+                  className="field num min-w-0 flex-1"
+                  value={ymdToInput(f.date_from)}
+                  onChange={(e) => setF({ date_from: inputToYmd(e.target.value) })}
+                />
+                <ArrowRight size={13} className="shrink-0 text-faint" aria-hidden="true" />
+                <input
+                  aria-label={`${t.dateRange} ${t.dateTo}`}
+                  type="date"
+                  className="field num min-w-0 flex-1"
+                  value={ymdToInput(f.date_to)}
+                  onChange={(e) => setF({ date_to: inputToYmd(e.target.value) })}
+                />
+              </div>
+              <div className="mt-1 flex gap-1">
+                <Button size="sm" variant="ghost" onClick={() => setF({ date_from: todayYmd(), date_to: todayYmd() })}>
+                  {t.today}
+                </Button>
+                {(f.date_from || f.date_to) && (
+                  <Button size="sm" variant="ghost" onClick={() => setF({ date_from: "", date_to: "" })}>
+                    {t.anyDate}
+                  </Button>
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section className="space-y-2.5">
+            <h4 className="eyebrow !text-[10.5px]">{t.namingTitle}</h4>
+            <div title={t.layoutHint}>
+              <Segmented
+                ariaLabel={t.namingTitle}
+                value={n.layout}
+                onChange={(layout) => setN({ layout })}
+                options={[
+                  { value: "keep", label: t.layoutKeep },
+                  { value: "flat", label: t.layoutFlat, active: "bg-warn-soft text-warn-ink" },
+                ]}
+              />
+            </div>
+            <Field label={t.template} hint={t.tokenHelp} htmlFor="rv-template">
+              <input
+                id="rv-template"
+                className="field num"
+                value={n.template}
+                placeholder={t.templatePlaceholder}
+                spellCheck={false}
+                onChange={(e) => setN({ template: e.target.value })}
+              />
+            </Field>
+            <div className="flex flex-wrap gap-1">
+              {NAME_TOKENS.map((tok) => (
+                <button
+                  key={tok}
+                  type="button"
+                  title={t.tokenHint(tok)}
+                  onClick={() => addToken(tok)}
+                  className="num h-6 cursor-pointer rounded-md border border-line-strong bg-sunken px-1.5 text-[11.5px] text-muted hover:border-line-hover hover:text-ink"
+                >
+                  {`{${tok}}`}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11.5px] text-faint">{t.tokenHelp}</p>
+            {pf && pf.rename_preview.length > 0 && (
+              <div className="rounded-[var(--radius-control)] bg-sunken px-3 py-2 ring-1 ring-line">
+                <div className="eyebrow !text-[10.5px]">{t.renamePreview}</div>
+                <ul className="mt-1 space-y-0.5">
+                  {pf.rename_preview.map((r) => (
+                    <li key={r.from} className="num flex min-w-0 items-center gap-1.5 text-[11.5px]" title={`${r.from} → ${r.to}`}>
+                      <span className="truncate text-muted">{basename(r.from)}</span>
+                      <ArrowRight size={11} className="shrink-0 text-faint" aria-hidden="true" />
+                      <span className="truncate text-good-ink">{r.to}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <p className="text-[11.5px] text-faint">{t.namingNote}</p>
+          </section>
+        </div>
+      )}
     </Step>
   );
 }
@@ -468,6 +654,7 @@ export function StartBar(props: {
   const warnings = pf?.warnings ?? [];
   const canStart = props.ready && !!pf && errors.length === 0 && !props.loading && !props.starting;
   const confirm = !!pf?.needs_confirmation;
+  const partial = !!pf && pf.excluded_count > 0;
   return (
     <div className="border-t border-line bg-surface px-4 py-3">
       <div aria-live="polite" className="mb-2 min-h-[20px]">
@@ -493,6 +680,21 @@ export function StartBar(props: {
           </div>
         )}
       </div>
+      {pf && !props.loading && (pf.excluded_count > 0 || pf.renamed_count > 0 || pf.media_issues.length > 0) && (
+        <div className="mb-2 flex flex-wrap gap-1">
+          {pf.media_issues.length > 0 && (
+            <Pill tone="bad" title={pf.media_issues.map((i) => `${i.rel}: ${i.detail}`).join("\n")}>
+              <TriangleAlert size={11} aria-hidden="true" /> {t.damagedChip(pf.media_issues.length)}
+            </Pill>
+          )}
+          {pf.excluded_count > 0 && (
+            <Pill tone="warn" title={bytes(pf.excluded_bytes)}>
+              {t.partialChip(pf.excluded_count)}
+            </Pill>
+          )}
+          {pf.renamed_count > 0 && <Pill tone="info">{t.renamedChip(pf.renamed_count)}</Pill>}
+        </div>
+      )}
       {(errors.length > 0 || warnings.length > 0) && !props.loading && (
         <ul className="mb-2 max-h-28 space-y-1 overflow-y-auto pr-1">
           {errors.map((e) => (
@@ -509,14 +711,14 @@ export function StartBar(props: {
       )}
       <Button
         size="lg"
-        variant={confirm ? "danger" : "primary"}
+        variant={confirm ? "danger" : partial ? "warn" : "primary"}
         disabled={!canStart}
         onClick={props.onStart}
         className="w-full"
-        title={confirm ? t.startAgainHint : undefined}
+        title={confirm ? t.startAgainHint : partial ? t.startPartialHint : undefined}
       >
         {props.starting ? <Loader size={16} className="animate-spin" aria-hidden="true" /> : <Play size={16} className="fill-current" aria-hidden="true" />}
-        {confirm ? t.startAgain(props.roll) : t.start(props.roll)}
+        {confirm ? t.startAgain(props.roll) : partial ? t.startPartial(props.roll) : t.start(props.roll)}
       </Button>
     </div>
   );

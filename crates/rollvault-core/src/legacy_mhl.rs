@@ -2,11 +2,10 @@
 //! Only MD5 and xxHash64 (big-endian) exist in that format.
 
 use crate::ascmhl::escape_xml;
-use crate::darwin_io;
 use crate::hashing::HashAlgo;
+use crate::util::write_atomic;
 use chrono::{DateTime, SecondsFormat, Utc};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -75,16 +74,6 @@ pub fn write(
     let stamp = creator.finish.format("%Y-%m-%d_%H%M%S");
     let roll = crate::preset::sanitize_component(roll_id);
     let path = root.join(format!("{roll}_{stamp}.mhl"));
-    let tmp = root.join(format!(".{roll}_{stamp}.mhl.tmp"));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(xml.as_bytes())?;
-        darwin_io::full_fsync(&f)?;
-    }
-    if let Err(e) = darwin_io::rename_no_replace(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let _ = darwin_io::fsync_dir(root);
+    write_atomic(&path, xml.as_bytes(), false)?;
     Ok(Some(path))
 }

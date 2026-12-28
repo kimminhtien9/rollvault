@@ -1,11 +1,72 @@
-//! Small helpers for calls that can block forever on a misbehaving volume
+//! Shared helpers: atomic writes, JSON loading, and calls that can block forever on a misbehaving volume
 //! (a wedged USB bridge, a stalled FSKit driver, or a pending macOS privacy
 //! prompt all make `open()` sleep in the kernel).
 
-use std::io;
+use crate::darwin_io;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+/// Write a file so that it is either complete or absent: temporary file in
+/// the same folder, flush to stable media, rename. With `replace: false` an
+/// existing file is never overwritten.
+pub fn write_atomic(path: &Path, data: &[u8], replace: bool) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(".{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("rollvault")));
+    let res = File::create(&tmp)
+        .and_then(|mut f| f.write_all(data).and_then(|_| darwin_io::full_fsync(&f)))
+        .and_then(|_| if replace { fs::rename(&tmp, path) } else { darwin_io::rename_no_replace(&tmp, path) });
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res?;
+    if let Some(parent) = path.parent() {
+        let _ = darwin_io::fsync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Read one of the app's own JSON files. `None` when it does not exist. A
+/// file that cannot be read or parsed is renamed to `<name>.corrupt-<time>`
+/// first, so the next save cannot destroy it.
+pub fn load_json_or_backup<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let err = match fs::read(path) {
+        Ok(data) => match serde_json::from_slice(&data) {
+            Ok(v) => return Some(v),
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => e.to_string(),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let backup = path.with_file_name(format!("{name}.corrupt-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    eprintln!("[rollvault] {} is unreadable ({err}); kept as {}", path.display(), backup.display());
+    let _ = fs::rename(path, &backup);
+    None
+}
+
+/// Whether a path read from a file (an MHL manifest, a chain) stays inside
+/// the folder it is joined to: relative, with no `..`.
+pub fn is_safe_rel(rel: &str) -> bool {
+    !rel.is_empty() && !rel.contains('\0') && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+pub fn human_bytes(b: u64) -> String {
+    let f = b as f64;
+    if f >= 1e12 {
+        format!("{:.2} TB", f / 1e12)
+    } else if f >= 1e9 {
+        format!("{:.2} GB", f / 1e9)
+    } else if f >= 1e6 {
+        format!("{:.1} MB", f / 1e6)
+    } else if f >= 1e3 {
+        format!("{:.0} KB", f / 1e3)
+    } else {
+        format!("{b} B")
+    }
+}
 
 /// Run `f` on a helper thread and give up after `timeout`. When it times
 /// out the helper thread is left behind (it is stuck in the kernel and
@@ -30,20 +91,8 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<O
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        if let Some(mut s) = stdout {
-            let _ = io::Read::read_to_end(&mut s, &mut v);
-        }
-        v
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        if let Some(mut s) = stderr {
-            let _ = io::Read::read_to_end(&mut s, &mut v);
-        }
-        v
-    });
+    let out_reader = PipeReader::spawn(stdout);
+    let err_reader = PipeReader::spawn(stderr);
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(st) = child.try_wait()? {
@@ -56,9 +105,49 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<O
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    Ok(Output { status, stdout, stderr })
+    Ok(Output { status, stdout: out_reader.finish(), stderr: err_reader.finish() })
+}
+
+/// Drains a child's pipe on its own thread. A grandchild (Chrome's helpers)
+/// can inherit the pipe and keep it open after the child exits, so the end
+/// of the stream is only waited for briefly.
+struct PipeReader {
+    data: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    const GRACE: Duration = Duration::from_secs(2);
+
+    fn spawn(pipe: Option<impl Read + Send + 'static>) -> PipeReader {
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let (tx, done) = mpsc::channel();
+        let sink = data.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 64 * 1024];
+            if let Some(mut p) = pipe {
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut v) = sink.lock() {
+                                v.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        PipeReader { data, done }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let _ = self.done.recv_timeout(Self::GRACE);
+        self.data.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+    }
 }
 
 fn epoch() -> Instant {
@@ -166,5 +255,56 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         let ok = output_with_timeout(Command::new("/bin/echo").arg("hi"), Duration::from_secs(5)).unwrap();
         assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn output_survives_a_grandchild_holding_the_pipe() {
+        let start = Instant::now();
+        let out = output_with_timeout(Command::new("/bin/sh").args(["-c", "echo hi; sleep 8 &"]), Duration::from_secs(20)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn large_output_is_complete() {
+        let out = output_with_timeout(Command::new("/usr/bin/head").args(["-c", "3000000", "/dev/zero"]), Duration::from_secs(20)).unwrap();
+        assert_eq!(out.stdout.len(), 3_000_000);
+    }
+
+    #[test]
+    fn atomic_write_respects_replace() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.json");
+        write_atomic(&p, b"1", false).unwrap();
+        assert!(write_atomic(&p, b"2", false).is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"1");
+        write_atomic(&p, b"3", true).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"3");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1, "no temporary file left");
+    }
+
+    #[test]
+    fn unreadable_json_is_kept_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("history.json");
+        assert_eq!(load_json_or_backup::<Vec<u32>>(&p), None);
+        fs::write(&p, b"[1,2").unwrap();
+        assert_eq!(load_json_or_backup::<Vec<u32>>(&p), None);
+        assert!(!p.exists());
+        let kept = fs::read_dir(d.path()).unwrap().next().unwrap().unwrap();
+        assert!(kept.file_name().to_string_lossy().starts_with("history.json.corrupt-"));
+        assert_eq!(fs::read(kept.path()).unwrap(), b"[1,2");
+        fs::write(&p, b"[1,2]").unwrap();
+        assert_eq!(load_json_or_backup::<Vec<u32>>(&p), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn unsafe_relative_paths() {
+        for ok in ["A.MP4", "PRIVATE/M4ROOT/CLIP/C0001.MP4", "..name.mp4"] {
+            assert!(is_safe_rel(ok), "{ok}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a\0b"] {
+            assert!(!is_safe_rel(bad), "{bad:?}");
+        }
     }
 }

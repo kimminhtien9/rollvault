@@ -2,6 +2,7 @@
 //! file list, an append-only event log (one JSON line per verified file) and
 //! a human-readable log. Enough to resume after a crash or power loss.
 
+use crate::util::write_atomic;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::{self, File, OpenOptions};
@@ -24,6 +25,12 @@ pub struct Journal {
     dir: PathBuf,
     events: Mutex<File>,
     log: Mutex<File>,
+}
+
+/// Job ids are UUIDs. They also come back from the UI, the command line and
+/// the editable history file, so check them before they become a path.
+pub fn is_valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub fn job_dir(data_dir: &Path, job_id: &str) -> PathBuf {
@@ -52,14 +59,8 @@ impl Journal {
     }
 
     pub fn write_json<T: Serialize>(&self, name: &str, value: &T) -> io::Result<()> {
-        let tmp = self.dir.join(format!(".{name}.tmp"));
         let data = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
-        }
-        fs::rename(tmp, self.dir.join(name))
+        write_atomic(&self.dir.join(name), &data, true)
     }
 
     pub fn event(&self, ev: &JournalEvent) {

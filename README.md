@@ -6,7 +6,7 @@
 
 Built with Rust (copy engine), Tauri 2 and React. Apple Silicon, macOS 13 or later.
 
-> **Status:** early (v0.1). The engine is covered by fault-injection tests, but it has not yet been proven on many real productions. Run it side by side with an established tool (OffShoot, Silverstack, ShotPut Pro) before relying on it alone.
+> **Status:** early (v0.3). The engine is covered by fault-injection tests, but it has not yet been proven on many real productions. Run it side by side with an established tool (OffShoot, Silverstack, ShotPut Pro) before relying on it alone.
 
 ## Why another offload tool
 
@@ -27,6 +27,13 @@ A DIT tool has one job: never lose footage, and be able to prove it. RollVault i
 - **Optional source re-read** that catches a card reader returning bad data.
 - **Concurrent cards.** Several cards can offload at once. HDDs and NAS shares get one writer at a time, and free space is reserved per job.
 - **On-set details.** The Mac is kept awake during jobs, a sound plays when a card is safe to eject, macOS notifications are sent, and cards can be ejected from the app.
+- **File filter.** Skip proxies, copy video only or photos only, copy only the clips recorded between two dates, or only the files not yet offloaded from a card that was never formatted. Filtering is per clip: a clip and its sidecars are always copied or skipped together. A filtered roll is a **partial offload** everywhere: amber start button, an amber line under safe-to-eject, `PARTIAL OFFLOAD` in the report and a `NotCopied.csv` list. The card fingerprint still covers the whole card.
+- **Rename and flatten.** Rename clips with a template (`{roll}_{orig}`, `{camera}_{roll}_{seq}`…) and keep the card folders or put everything in one flat folder. Sidecars follow their clip (`C0001M01.XML` becomes `A001_C0001M01.XML`), names are fixed at preflight so a resumed job writes the same names, clashes are refused, and every new name is recorded with its checksum in `RenameMap.csv`. Refused for MXF, R3D, BRAW, ARRIRAW, CRM and AVCHD cards, whose names are part of the recording.
+- **Damaged-clip warning.** MP4/MOV structure is checked on the verified SSD copy before the card is announced safe to eject: no index (interrupted recording), truncated data, empty clips and Sony `.RSV` leftovers. `.RSV` and empty clips are already flagged at preflight, while the card is in hand. Damaged clips get a red banner, a different sound and a `DAMAGED` badge in the report.
+- **Offload catalog.** Every roll is remembered with its files, hashes and drives, even after history auto-clean. It powers clip search ("which drive has C0123?"), "only new files", and duplicate warnings (same clip already in another roll, or same content under another name).
+- **End-of-day report.** One page per project and shoot date: rolls per camera, copies per drive, damaged clips, partial offloads and cards that never became safe, written to every connected drive used that day (HTML and PDF).
+- **Presets.** Save the offload setup (destinations, templates, checksum, copies, filter, naming) as a preset, and share presets with the team as a `.json` file.
+- **Team updates.** `scripts/release.sh` builds the DMG and a `latest.json`; put both on an `https://` NAS or web server and set the link in Settings (plain `http://` is refused). The app shows when a newer version is available.
 - **English and Vietnamese** interface.
 
 ![Camera report](docs/camera-report.png)
@@ -37,7 +44,7 @@ Requirements:
 
 - Rust via [rustup](https://rustup.rs) (stable)
 - Node.js 20 or later
-- `brew install ffmpeg` for report thumbnails and metadata
+- ffmpeg and ffprobe for report thumbnails and metadata: `brew install ffmpeg`, or, on a Mac without Homebrew, a static arm64 build placed in `~/.local/bin` (RollVault looks there too)
 - Google Chrome, optional, for PDF export
 
 ```bash
@@ -48,7 +55,21 @@ npm run tauri build     # produce RollVault.app and a .dmg
 
 The app is written to `target/release/bundle/macos/RollVault.app`. Copy it to `/Applications` on the internal drive. Do not run RollVault from an external drive that you also use as a destination: if that drive disconnects, macOS can no longer page in the app's code.
 
-The build is ad-hoc signed and not notarized. On another Mac, right-click the app and choose Open the first time.
+The build is ad-hoc signed and not notarized (no Apple Developer ID). On another Mac, macOS blocks the first launch. Open it once, then go to System Settings › Privacy & Security and click **Open Anyway**. Or remove the download quarantine in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/RollVault.app
+```
+
+Because every ad-hoc build has a new signature, macOS may ask again for access to removable volumes after an update.
+
+### Team release
+
+```bash
+scripts/release.sh https://nas.local/rollvault "What changed"
+```
+
+This builds the app and writes `release/<version>/` with the DMG and `latest.json` (version, download link, SHA-256, notes). Upload both to the given URL and set the link to `latest.json` in Settings › Updates on every Mac.
 
 ## Using it
 
@@ -71,6 +92,10 @@ rollvault-cli offload --source /Volumes/Untitled \
 rollvault-cli resume <job-id>
 rollvault-cli verify "/Volumes/Archive/20261025_TVC_BrandX/01_FOOTAGE/Day01/CAM_A/A001"
 rollvault-cli hash <file> --algo xxh64
+rollvault-cli offload ... --media video --skip-proxies --only-new \
+  --date-from 20261120 --date-to 20261120 --rename "{roll}_{orig}" [--flat]
+rollvault-cli check /Volumes/Untitled          # damaged / interrupted clips
+rollvault-cli search C0123                     # find a clip in every roll
 ```
 
 Set `RV_LANG=vi` for Vietnamese messages.
@@ -102,6 +127,10 @@ crates/rollvault-core/      engine, testable without the UI
   src/legacy_mhl.rs         MHL v1.1
   src/reverify.rs           re-verify a folder against its ASC MHL history
   src/report.rs             camera report: ffprobe, Sony XML, thumbnails, HTML/PDF
+  src/selection.rs          copy plan: clip groups, file filter, rename, flat layout
+  src/integrity.rs          damaged-clip detection (MP4/MOV structure, Sony .RSV)
+  src/catalog.rs            offload catalog: search, only-new, duplicates
+  src/day_report.rs         end-of-day report
   src/volumes.rs            drive discovery, physical device identity, timeouts
   src/scheduler.rs          per-drive write permits and space reservations
   src/darwin_io.rs          F_NOCACHE, F_FULLFSYNC, cache purge, no-replace rename

@@ -1,22 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
-import { Coffee, ScrollText, Settings as SettingsIcon, ShieldCheck, ShieldEllipsis } from "lucide-react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { Coffee, Download, ScrollText, Settings as SettingsIcon, ShieldCheck, ShieldEllipsis } from "lucide-react";
 import { api, errorText, inTauri } from "./api";
-import type { AppInfo, HistoryEntry, JobRequest, JobSnapshot, Kind, Preflight, RollMeta, Tier, VerifySnapshot, VolumeInfo } from "./types";
-import { isActive } from "./types";
-import type { Project, Settings } from "./lib/settings";
-import { guessFirstRoll, normalizeSettings, volumeKey } from "./lib/settings";
+import type { AppInfo, HistoryEntry, JobRequest, JobSnapshot, Kind, Preflight, RollMeta, Tier, UpdateInfo, VerifySnapshot, VolumeInfo } from "./types";
+import { isActive, readsCard } from "./types";
+import type { Preset, Project, Settings } from "./lib/settings";
+import { PRESET_FILE_KIND, applyPreset, guessFirstRoll, normalizePreset, normalizeSettings, presetFromSettings, volumeKey } from "./lib/settings";
 import { basename } from "./lib/format";
 import { applyTheme } from "./lib/theme";
 import { DICTS, I18nProvider } from "./i18n";
-import { DestStep, type DestRow, RollStep, SourceStep, StartBar } from "./components/Setup";
+import { DestStep, type DestRow, FilesStep, RollStep, SourceStep, StartBar } from "./components/Setup";
 import { JobCard } from "./components/JobCard";
 import { VerifyCard } from "./components/VerifyCard";
 import { HistoryDrawer } from "./components/HistoryDrawer";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { Button, Modal, Segmented } from "./components/ui";
 
+type Confirm = { title: string; body: string; run: () => void };
 type Toast = { text: string; tone: "good" | "bad" | "info" };
 
 function volumeOf(path: string, volumes: VolumeInfo[]): VolumeInfo | null {
@@ -49,6 +50,9 @@ export default function App() {
   const [drawer, setDrawer] = useState<"history" | "settings" | null>(null);
   const [askClose, setAskClose] = useState(false);
   const [askRepeat, setAskRepeat] = useState(false);
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [presetName, setPresetName] = useState<string | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const knownMounts = useRef<Set<string> | null>(null);
   const pfSeq = useRef(0);
@@ -230,6 +234,8 @@ export default function App() {
       branding: { company: settings.company, logo_data_uri: settings.logoDataUri },
       location: settings.location,
       confirm_repeat_card: false,
+      filter: settings.filter,
+      naming: settings.naming,
     };
   }, [settings, meta, destRows, activeTiers, source]);
 
@@ -249,10 +255,12 @@ export default function App() {
   }, [settings?.rollTemplate, meta]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Preflight: debounced, stale results ignored, re-run when language changes.
-  const requestKey = JSON.stringify(request);
+  // The logo (up to ~2.7 MB as text) plays no part in it, so it is not sent.
+  const checkRequest = useMemo(() => request && { ...request, branding: { company: "", logo_data_uri: null } }, [request]);
+  const requestKey = useMemo(() => JSON.stringify(checkRequest), [checkRequest]);
   const activeKey = jobs.map((j) => j.id + j.phase).join(",");
   useEffect(() => {
-    if (!ready || !request) {
+    if (!ready || !checkRequest) {
       setPreflight(null);
       setPfLoading(false);
       return;
@@ -261,7 +269,7 @@ export default function App() {
     setPfLoading(true);
     const h = window.setTimeout(() => {
       api
-        .preflight(request)
+        .preflight(checkRequest)
         .then((pf) => seq === pfSeq.current && setPreflight(pf))
         .catch((e) => seq === pfSeq.current && notify(errorText(e), "bad"))
         .finally(() => seq === pfSeq.current && setPfLoading(false));
@@ -272,13 +280,30 @@ export default function App() {
   const busySources = useMemo(() => {
     const s = new Set<string>();
     for (const j of jobs) {
-      if (["queued", "scanning", "waiting_device", "copying", "source_verify"].includes(j.phase)) {
+      if (readsCard(j.phase)) {
         const v = volumeOf(j.source, volumes);
         s.add(v ? v.mount_point : j.source);
       }
     }
     return s;
   }, [jobs, volumes]);
+
+  // Team update manifest: checked once at launch when a link is set.
+  const updateUrl = settings?.updateUrl ?? "";
+  const checkedUpdate = useRef(false);
+  useEffect(() => {
+    if (!updateUrl || checkedUpdate.current || !inTauri) return;
+    checkedUpdate.current = true;
+    api
+      .checkUpdate(updateUrl)
+      .then((u) => {
+        if (u.newer) {
+          setUpdate(u);
+          notify(tRef.current.updateAvailable(u.latest), "info");
+        }
+      })
+      .catch(() => {});
+  }, [updateUrl, notify]);
 
   // ---- actions -----------------------------------------------------------
   const guard = async (fn: () => Promise<unknown>, ok?: string) => {
@@ -307,6 +332,19 @@ export default function App() {
       setCamera(cam);
       setRoll(p.cameras[cam] ?? guessFirstRoll(cam));
     }
+  };
+
+  const deleteProject = (p: Project) => {
+    const next = settings?.projects.find((x) => x.id !== p.id);
+    if (!next) return;
+    setConfirm({
+      title: t.deleteProject,
+      body: t.confirmDeleteProject(p.projectName),
+      run: () => {
+        switchProject(next.id);
+        setSettings((s) => (s ? { ...s, projects: s.projects.filter((x) => x.id !== p.id) } : s));
+      },
+    });
   };
 
   const setTier = (path: string, tier: "off" | Tier) => {
@@ -375,6 +413,73 @@ export default function App() {
     if (typeof p === "string") startVerify(p);
   };
 
+  // ---- presets -----------------------------------------------------------
+  const pickPreset = (p: Preset) => {
+    patchSettings(applyPreset(p));
+    patchProject({ presetId: p.id });
+    notify(t.toastPresetApplied(p.name), "good");
+  };
+
+  const savePreset = (name: string) => {
+    if (!settings || !name.trim()) return;
+    const p = presetFromSettings(settings, name);
+    const rest = settings.presets.filter((x) => x.name.toLowerCase() !== p.name.toLowerCase());
+    patchSettings({ presets: [...rest, p] });
+    patchProject({ presetId: p.id });
+    setPresetName(null);
+    notify(t.toastPresetSaved(p.name), "good");
+  };
+
+  const deletePreset = (p: Preset) => {
+    setConfirm({
+      title: t.presetDelete,
+      body: t.presetDeleteConfirm(p.name),
+      run: () => {
+        setSettings((s) => (s ? { ...s, presets: s.presets.filter((x) => x.id !== p.id) } : s));
+        if (project?.presetId === p.id) patchProject({ presetId: null });
+      },
+    });
+  };
+
+  const exportPresets = async () => {
+    if (!settings || settings.presets.length === 0) return;
+    const path = await save({ title: t.presetFileTitle, defaultPath: "RollVault-presets.json", filters: [{ name: "JSON", extensions: ["json"] }] });
+    if (!path) return;
+    const body = JSON.stringify({ kind: PRESET_FILE_KIND, version: 1, presets: settings.presets }, null, 2);
+    guard(() => api.writeJsonFile(path, body), t.toastPresetsExported(settings.presets.length));
+  };
+
+  const importPresets = async () => {
+    if (!settings) return;
+    const path = await open({ multiple: false, title: t.presetFileTitle, filters: [{ name: "JSON", extensions: ["json"] }] });
+    if (typeof path !== "string") return;
+    guard(async () => {
+      let data: unknown;
+      try {
+        data = JSON.parse(await api.readJsonFile(path));
+      } catch {
+        throw t.presetFileInvalid;
+      }
+      const d = data as { kind?: string; presets?: unknown[] };
+      if (d?.kind !== PRESET_FILE_KIND || !Array.isArray(d.presets)) throw t.presetFileInvalid;
+      const incoming = d.presets.map(normalizePreset).filter((p): p is Preset => !!p);
+      if (incoming.length === 0) throw t.presetFileInvalid;
+      const names = new Set(incoming.map((p) => p.name.toLowerCase()));
+      patchSettings({ presets: [...settings.presets.filter((p) => !names.has(p.name.toLowerCase())), ...incoming] });
+      notify(t.toastPresetsImported(incoming.length), "good");
+    });
+  };
+
+  const dayReport = async (project: string, date: string, pdf: boolean) => {
+    try {
+      const r = await api.buildDayReport(project, date, pdf);
+      notify([t.toastDayReport(r.written.length), ...r.warnings].join("\n"), r.warnings.length ? "info" : "good");
+      await api.openPath(r.pdf ?? r.html);
+    } catch (e) {
+      notify(errorText(e), "bad");
+    }
+  };
+
   const pickLogo = async () => {
     const p = await open({ multiple: false, title: t.pickLogoTitle, filters: [{ name: t.images, extensions: ["png", "jpg", "jpeg", "svg", "webp"] }] });
     if (typeof p === "string") guard(async () => patchSettings({ logoDataUri: await api.readLogo(p) }));
@@ -407,6 +512,11 @@ export default function App() {
             </div>
           </div>
           <div data-tauri-drag-region className="flex-1 self-stretch" />
+          {update?.newer && update.url && (
+            <Button size="sm" variant="good" onClick={() => guard(() => api.openUrl(update.url))} title={update.notes || undefined}>
+              <Download size={13} aria-hidden="true" /> {t.updateAvailable(update.latest)}
+            </Button>
+          )}
           {activeCount > 0 && (
             <span role="status" className="flex items-center gap-1.5 rounded-full border border-link/30 bg-info-soft px-2.5 py-1 text-[12px] font-semibold text-link">
               <Coffee size={13} aria-hidden="true" /> {t.runningBadge(activeCount)}
@@ -454,8 +564,12 @@ export default function App() {
                 onSettings={patchSettings}
                 onProject={patchProject}
                 onSwitchProject={switchProject}
+                onDeleteProject={deleteProject}
                 onCamera={changeCamera}
                 onRoll={setRoll}
+                onApplyPreset={pickPreset}
+                onSavePreset={() => setPresetName("")}
+                onDeletePreset={deletePreset}
               />
               <DestStep
                 rows={destRows}
@@ -467,6 +581,13 @@ export default function App() {
                 onKind={setKind}
                 onAddFolder={addDestFolder}
                 onRemoveCustom={removeCustom}
+              />
+              <FilesStep
+                filter={settings.filter}
+                naming={settings.naming}
+                preflight={preflight}
+                onFilter={(filter) => patchSettings({ filter })}
+                onNaming={(naming) => patchSettings({ naming })}
               />
             </div>
             <StartBar preflight={preflight} loading={pfLoading} ready={ready} hint={hint} starting={starting} roll={roll} onStart={start} />
@@ -541,6 +662,11 @@ export default function App() {
                 notify(t.toastHistoryDeleted(n), "good");
               })
             }
+            onSearch={api.searchClips}
+            loadDays={api.reportDays}
+            onDayReport={dayReport}
+            defaultProject={project.projectName}
+            defaultDate={project.shootDate}
           />
         )}
         {drawer === "settings" && (
@@ -551,6 +677,20 @@ export default function App() {
             onPickLogo={pickLogo}
             onClose={() => setDrawer(null)}
             onOpenData={() => info && guard(() => api.openPath(info.data_dir))}
+            onDeletePreset={deletePreset}
+            onExportPresets={exportPresets}
+            onImportPresets={importPresets}
+            onCheckUpdate={async () => {
+              try {
+                const u = await api.checkUpdate(settings.updateUrl);
+                if (u.newer) setUpdate(u);
+                return u;
+              } catch (e) {
+                notify(errorText(e), "bad");
+                return null;
+              }
+            }}
+            onOpenUrl={(url) => guard(() => api.openUrl(url))}
           />
         )}
 
@@ -569,6 +709,58 @@ export default function App() {
             }
           >
             {t.repeatBody(preflight.previously_offloaded.camera_id, preflight.previously_offloaded.roll_id)}
+          </Modal>
+        )}
+
+        {presetName !== null && (
+          <Modal
+            title={t.presetSave}
+            onClose={() => setPresetName(null)}
+            actions={
+              <>
+                <Button onClick={() => setPresetName(null)}>{t.cancel}</Button>
+                <Button variant="primary" disabled={!presetName.trim()} onClick={() => savePreset(presetName)}>
+                  {t.presetSave}
+                </Button>
+              </>
+            }
+          >
+            <label className="block">
+              <span className="mb-1 block text-[12px] font-medium text-muted">{t.presetSavePrompt}</span>
+              <input
+                autoFocus
+                className="field"
+                value={presetName}
+                maxLength={80}
+                placeholder={project.projectName}
+                onChange={(e) => setPresetName(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && presetName.trim() && savePreset(presetName)}
+              />
+            </label>
+          </Modal>
+        )}
+
+        {confirm && (
+          <Modal
+            tone="bad"
+            title={confirm.title}
+            onClose={() => setConfirm(null)}
+            actions={
+              <>
+                <Button onClick={() => setConfirm(null)}>{t.cancel}</Button>
+                <Button
+                  variant="danger"
+                  onClick={() => {
+                    confirm.run();
+                    setConfirm(null);
+                  }}
+                >
+                  {confirm.title}
+                </Button>
+              </>
+            }
+          >
+            {confirm.body}
           </Modal>
         )}
 

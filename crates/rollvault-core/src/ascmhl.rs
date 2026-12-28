@@ -5,10 +5,11 @@
 
 use crate::darwin_io;
 use crate::hashing::{HashAlgo, c4_of_file, hash_bytes, hash_of_hash_list};
+use crate::util::{is_safe_rel, write_atomic};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,7 +27,7 @@ pub fn default_ignore_patterns() -> Vec<String> {
 
 /// Whether a root-relative path is excluded by [`default_ignore_patterns`].
 pub fn is_ignored(rel: &str) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let name = crate::scan::file_name(rel);
     name == ".DS_Store"
         || name.starts_with("._")
         || rel.split('/').any(|c| c == ASCMHL_DIR)
@@ -205,7 +206,7 @@ pub struct ChainEntry {
     pub c4: String,
 }
 
-fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+pub(crate) fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let a = s.find(open)? + open.len();
     let b = s[a..].find(close)? + a;
     Some(&s[a..b])
@@ -224,43 +225,24 @@ pub fn read_chain(ascmhl_dir: &Path) -> io::Result<Vec<ChainEntry>> {
         let block = &block[..end];
         let seq = between(block, "sequencenr=\"", "\"").and_then(|v| v.parse().ok()).unwrap_or(0);
         let path = between(block, "<path>", "</path>").unwrap_or_default();
+        let path = unescape_xml(path.trim());
+        // The chain lives on a drive anyone may have written to: it may only
+        // name manifests in its own folder.
+        if !is_safe_rel(&path) || path.contains('/') {
+            return Err(io::Error::other(l!("The ASC MHL chain has an invalid path: {}", "Chain ASC MHL có đường dẫn không hợp lệ: {}", path)));
+        }
         let c4 = between(block, "<c4>", "</c4>").unwrap_or_default();
-        out.push(ChainEntry {
-            sequence: seq,
-            path: unescape_xml(path.trim()),
-            c4: c4.trim().to_string(),
-        });
+        out.push(ChainEntry { sequence: seq, path, c4: c4.trim().to_string() });
     }
     Ok(out)
 }
 
-fn unescape_xml(s: &str) -> String {
+pub(crate) fn unescape_xml(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
-}
-
-fn write_atomic(path: &Path, data: &[u8], replace: bool) -> io::Result<()> {
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("mhl")
-    ));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        darwin_io::full_fsync(&f)?;
-    }
-    let res = if replace { fs::rename(&tmp, path) } else { darwin_io::rename_no_replace(&tmp, path) };
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res?;
-    if let Some(parent) = path.parent() {
-        let _ = darwin_io::fsync_dir(parent);
-    }
-    Ok(())
 }
 
 fn hash_element(indent: &str, tag: &str, value: &str, action: Option<Action>, date: &str) -> String {
@@ -358,7 +340,7 @@ pub fn render_manifest(g: &Generation<'_>) -> String {
     x
 }
 
-fn render_chain(entries: &[ChainEntry]) -> String {
+pub(crate) fn render_chain(entries: &[ChainEntry]) -> String {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     x.push_str("<ascmhldirectory xmlns=\"urn:ASC:MHL:DIRECTORY:v2.0\">\n");
@@ -490,5 +472,15 @@ mod tests {
         ];
         fs::write(d.path().join(CHAIN_FILE), render_chain(&entries)).unwrap();
         assert_eq!(read_chain(d.path()).unwrap(), entries);
+    }
+
+    #[test]
+    fn chain_cannot_leave_its_folder() {
+        let d = tempfile::tempdir().unwrap();
+        for bad in ["../../secret.mhl", "/etc/hosts", "sub/0001.mhl", ""] {
+            let entries = [ChainEntry { sequence: 1, path: bad.into(), c4: "c4abc".into() }];
+            fs::write(d.path().join(CHAIN_FILE), render_chain(&entries)).unwrap();
+            assert!(read_chain(d.path()).is_err(), "{bad:?}");
+        }
     }
 }

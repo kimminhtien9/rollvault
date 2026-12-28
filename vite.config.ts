@@ -9,6 +9,8 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
+  // Inlined assets become data: URLs, which the app's CSP blocks for fonts.
+  build: { assetsInlineLimit: 0 },
   server: {
     port: 1420,
     strictPort: true,

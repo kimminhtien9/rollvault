@@ -1,6 +1,6 @@
 // Demo data used only when the UI runs outside Tauri (plain browser), so the
 // layout can be previewed and screenshotted without a backend.
-import type { AppInfo, HistoryEntry, JobSnapshot, Preflight, VolumeInfo } from "./types";
+import type { AppInfo, ClipHit, DayReportOut, HistoryEntry, JobSnapshot, Preflight, ReportDay, VolumeInfo } from "./types";
 
 const GB = 1e9;
 const vol = (p: Partial<VolumeInfo>): VolumeInfo => ({
@@ -107,6 +107,10 @@ const jobs: JobSnapshot[] = [
     resumable: false,
     card_ejected: false,
     algo: "xxh64",
+    excluded_files: 0,
+    excluded_bytes: 0,
+    renamed_files: 0,
+    media_issues: [],
   },
   {
     id: "job-a002",
@@ -140,6 +144,17 @@ const jobs: JobSnapshot[] = [
     resumable: false,
     card_ejected: false,
     algo: "xxh64",
+    excluded_files: 24,
+    excluded_bytes: 3.2 * GB,
+    renamed_files: 0,
+    media_issues: [
+      {
+        rel: "PRIVATE/M4ROOT/CLIP/C0211.MP4",
+        dest_rel: "PRIVATE/M4ROOT/CLIP/C0211.MP4",
+        kind: "no_index",
+        detail: "no index (moov): the recording was interrupted and the clip will not play",
+      },
+    ],
   },
 ];
 
@@ -161,6 +176,15 @@ const preflight: Preflight = {
   distinct_devices: 3,
   previously_offloaded: null,
   needs_confirmation: false,
+  card_file_count: 412,
+  card_bytes: 194 * GB,
+  excluded_count: 0,
+  excluded_bytes: 0,
+  filter_summary: { proxies: 0, media: 0, dates: 0, already: 0 },
+  renamed_count: 0,
+  rename_preview: [],
+  media_issues: [],
+  overlaps: [],
 };
 
 const info: AppInfo = {
@@ -175,7 +199,39 @@ const info: AppInfo = {
 
 const history: HistoryEntry[] = [];
 
+const days: ReportDay[] = [{ project: "TVC_BrandX", shoot_date: "20261025", rolls: 3 }];
+
+const hits: ClipHit[] = [
+  {
+    name: "C0287.MP4",
+    rel: "PRIVATE/M4ROOT/CLIP/C0287.MP4",
+    dest_rel: "PRIVATE/M4ROOT/CLIP/C0287.MP4",
+    size: 1.8 * GB,
+    mtime: 1761370000,
+    hash: "3f9c0a1b2c3d4e5f",
+    job_id: "job-a002",
+    meta: meta("A002", "CAM_A_FX6"),
+    created_at: now,
+    safe: true,
+    copies: [
+      { volume_name: "SOF SSD 2TB", roll_dir: "/Volumes/SOF SSD 2TB/A002", path: "/Volumes/SOF SSD 2TB/A002/PRIVATE/M4ROOT/CLIP/C0287.MP4", complete: true, online: true },
+      { volume_name: "ARCHIVE 5TB", roll_dir: "/Volumes/ARCHIVE 5TB/A002", path: "/Volumes/ARCHIVE 5TB/A002/PRIVATE/M4ROOT/CLIP/C0287.MP4", complete: true, online: false },
+    ],
+  },
+];
+
+const params = new URLSearchParams(window.location.search);
+// ?demo=files opens step 4 with a filter and a rename template (screenshots).
+const demoFiles = params.get("demo") === "files";
+
 let settings: unknown = {
+  ...(demoFiles
+    ? {
+        filter: { skip_proxies: true, media: "video", only_new: false, date_from: "", date_to: "" },
+        naming: { layout: "keep", template: "{roll}_{orig}" },
+        presets: [{ name: "TVC Sony FX · 2 SSD + NAS", filter: { skip_proxies: true }, naming: { template: "{roll}_{orig}" } }],
+      }
+    : {}),
   ditName: "Alex Morgan",
   language: new URLSearchParams(window.location.search).get("lang") === "vi" ? "vi" : "en",
   destTiers: { "/Volumes/SOF SSD 2TB": "primary", "/Volumes/T5": "primary", "/Volumes/ARCHIVE 5TB": "cascade" },
@@ -202,8 +258,34 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
     }
     case "verify_tasks":
       return r([]);
-    case "preflight":
-      return r(preflight);
+    case "preflight": {
+      const req = (args?.req ?? {}) as { filter?: { media?: string; skip_proxies?: boolean }; naming?: { template?: string } };
+      const partial = req.filter?.media && req.filter.media !== "all" ? 24 : req.filter?.skip_proxies ? 136 : 0;
+      const tpl = req.naming?.template?.trim();
+      return r({
+        ...preflight,
+        excluded_count: partial,
+        excluded_bytes: partial * 0.13 * GB,
+        file_count: preflight.file_count - partial,
+        renamed_count: tpl ? 272 : 0,
+        rename_preview: tpl
+          ? [
+              { from: "PRIVATE/M4ROOT/CLIP/C0001.MP4", to: "PRIVATE/M4ROOT/CLIP/A004_C0001.MP4" },
+              { from: "PRIVATE/M4ROOT/CLIP/C0002.MP4", to: "PRIVATE/M4ROOT/CLIP/A004_C0002.MP4" },
+            ]
+          : [],
+      });
+    }
+    case "search_clips":
+      return r(String(args?.query ?? "").trim() ? hits : []);
+    case "report_days":
+      return r(days);
+    case "build_day_report": {
+      const out: DayReportOut = { html: "/Volumes/SOF SSD 2TB/20261025_TVC_BrandX/03_DIT_REPORTS/20261025_TVC_BrandX_DayReport.html", pdf: null, written: ["x"], warnings: [] };
+      return r(out);
+    }
+    case "check_update":
+      return r({ current: "0.3.0", latest: "0.3.0", newer: false, url: "", notes: "", sha256: "" });
     case "load_settings":
       return r(settings);
     case "save_settings":

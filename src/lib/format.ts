@@ -53,3 +53,8 @@ export function basename(p: string): string {
   const parts = p.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? p;
 }
+
+/** "20261120" -> "20/11/2026" (or the input when it is not a date). */
+export function ymdLabel(ymd: string): string {
+  return /^\d{8}$/.test(ymd) ? `${ymd.slice(6, 8)}/${ymd.slice(4, 6)}/${ymd.slice(0, 4)}` : ymd;
+}

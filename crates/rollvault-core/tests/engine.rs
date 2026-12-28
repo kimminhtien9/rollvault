@@ -57,6 +57,8 @@ fn request(card: &Path, dests: &[(&Path, Tier, DeviceKind)], roll: &str) -> JobR
         branding: Default::default(),
         location: String::new(),
         confirm_repeat_card: false,
+        filter: Default::default(),
+        naming: Default::default(),
     }
 }
 
@@ -385,6 +387,52 @@ fn cancel_then_resume_completes_with_valid_mhl() {
         xsd_validate(&roll);
         ascmhl_validate(&roll, t.path());
     }
+}
+
+#[test]
+fn resume_refuses_another_drive_with_the_same_name_and_busy_drives_stay() {
+    let t = tempfile::tempdir().unwrap();
+    let Some(imgs) = images(t.path(), &["rvU_ssd1", "rvU_ssd2"], 160) else { return };
+    let card = t.path().join("card");
+    make_sony_card(&card);
+    let data = t.path().join("data");
+    let e = engine(&data);
+    e.set_faults(EngineFaults {
+        primary: Some(Arc::new(FaultInjector { chunk_delay: Some(Duration::from_millis(150)).into(), ..Default::default() })),
+        ..Default::default()
+    });
+    let req = request(
+        &card,
+        &[(&imgs[0].mount, Tier::Primary, DeviceKind::Ssd), (&imgs[1].mount, Tier::Primary, DeviceKind::Ssd)],
+        "U001",
+    );
+    let id = e.start(req).unwrap_or_else(|pf| panic!("{:?}", pf.errors));
+    std::thread::sleep(Duration::from_millis(500));
+    let mount = std::fs::canonicalize(&imgs[0].mount).unwrap();
+    assert!(e.eject_volume(&mount.display().to_string()).is_err(), "a drive being written to must not be ejected");
+    e.cancel(&id);
+    let s = wait(&e, &id, Duration::from_secs(60));
+    assert_eq!(s.phase, JobPhase::Cancelled);
+    e.set_faults(EngineFaults::default());
+
+    // Pretend the job was written to another volume at the same mount path.
+    let layout = data.join("jobs").join(&id).join("layout.json");
+    let good = std::fs::read(&layout).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    assert!(v["dests"][0]["volume_uuid"].is_string(), "the volume identity is recorded: {v}");
+    v["dests"][0]["volume_uuid"] = "00000000-0000-0000-0000-000000000000".into();
+    std::fs::write(&layout, serde_json::to_vec(&v).unwrap()).unwrap();
+    let keep = PathBuf::from(&s.dests[0].roll_dir).join("PRIVATE/M4ROOT/CLIP/C0003.MP4");
+    std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+    std::fs::write(&keep, b"footage of another job").unwrap();
+    let err = e.resume(&id).unwrap_err();
+    assert!(err.contains("not the one"), "{err}");
+    assert!(keep.exists(), "nothing may be deleted on the wrong drive");
+
+    std::fs::write(&layout, good).unwrap();
+    e.resume(&id).unwrap();
+    assert_eq!(wait(&e, &id, Duration::from_secs(120)).phase, JobPhase::Completed);
+    assert!(e.resume("../jobs").is_err());
 }
 
 #[test]
@@ -782,4 +830,187 @@ fn history_delete_and_auto_clean() {
     drop(e);
     let ids: Vec<String> = engine(data.path()).history().into_iter().map(|h| h.job_id).collect();
     assert_eq!(ids, vec!["new-done".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// File filter, renaming, damaged clips, offload catalog
+// ---------------------------------------------------------------------------
+
+fn reverify_ok(roll: &Path) {
+    let p = rollvault_core::reverify::VerifyProgress::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let out = rollvault_core::reverify::verify_folder(roll, "test", "DIT", &cancel, &p).unwrap();
+    assert!(out.ok() && out.unrecorded.is_empty() && out.missing.is_empty(), "{}: {out:?}", roll.display());
+}
+
+#[test]
+fn filtered_renamed_roll_cascades_resumes_and_reverifies() {
+    use rollvault_core::selection::{FileFilter, FolderLayout, MediaFilter, NamingRule};
+    let t = tempfile::tempdir().unwrap();
+    let Some(imgs) = images(t.path(), &["rvR_ssd1", "rvR_ssd2", "rvR_hdd"], 160) else { return };
+    let card = t.path().join("card");
+    make_sony_card(&card);
+    let data = t.path().join("data");
+    let e = engine(&data);
+    let faults = Arc::new(FaultInjector::default());
+    *faults.chunk_delay.lock().unwrap() = Some(Duration::from_millis(60));
+    e.set_faults(EngineFaults { primary: Some(faults), cascade: None, ..Default::default() });
+    let mut req = request(
+        &card,
+        &[
+            (&imgs[0].mount, Tier::Primary, DeviceKind::Ssd),
+            (&imgs[1].mount, Tier::Primary, DeviceKind::Ssd),
+            (&imgs[2].mount, Tier::Cascade, DeviceKind::Hdd),
+        ],
+        "R001",
+    );
+    req.filter = FileFilter { media: MediaFilter::Video, ..Default::default() };
+    req.naming = NamingRule { layout: FolderLayout::Keep, template: "{roll}_{orig}".into() };
+    let pf = e.preflight(&req);
+    assert!(pf.ok, "{:?}", pf.errors);
+    assert_eq!(pf.card_file_count, 9);
+    assert_eq!(pf.excluded_count, 1, "the still photo stays on the card");
+    assert_eq!(pf.file_count, 8);
+    assert!(pf.renamed_count >= 6, "{}", pf.renamed_count);
+    assert!(pf.warnings.iter().any(|w| w.contains("Partial offload")), "{:?}", pf.warnings);
+
+    // Cancel mid-copy, restart the engine, resume: the frozen plan must be reused.
+    let id = e.start(req.clone()).unwrap_or_else(|pf| panic!("{:?}", pf.errors));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(e.cancel(&id));
+    assert_eq!(wait(&e, &id, Duration::from_secs(60)).phase, JobPhase::Cancelled);
+    drop(e);
+    let e = engine(&data);
+    e.resume(&id).expect("resume");
+    let s = wait(&e, &id, Duration::from_secs(120));
+    assert_eq!(s.phase, JobPhase::Completed, "{} {:?}", s.status_text, s.errors);
+    assert!(s.safe_to_eject);
+    assert_eq!(s.excluded_files, 1);
+    assert_eq!(s.verified_copies, 3);
+    for d in &s.dests {
+        let roll = PathBuf::from(&d.roll_dir);
+        for (from, to) in [
+            ("PRIVATE/M4ROOT/CLIP/C0001.MP4", "PRIVATE/M4ROOT/CLIP/R001_C0001.MP4"),
+            ("PRIVATE/M4ROOT/CLIP/C0001M01.XML", "PRIVATE/M4ROOT/CLIP/R001_C0001M01.XML"),
+            ("PRIVATE/M4ROOT/CLIP/C0003.MP4", "PRIVATE/M4ROOT/CLIP/R001_C0003.MP4"),
+            ("PRIVATE/M4ROOT/THMBNL/C0001T01.JPG", "PRIVATE/M4ROOT/THMBNL/R001_C0001T01.JPG"),
+            ("PRIVATE/M4ROOT/MEDIAPRO.XML", "PRIVATE/M4ROOT/MEDIAPRO.XML"),
+        ] {
+            assert!(files_equal(&card.join(from), &roll.join(to)), "{to} on {}", d.volume_name);
+        }
+        assert!(!roll.join("DCIM").exists(), "filtered photo folder must not be created");
+        assert!(!roll.join("PRIVATE/M4ROOT/CLIP/C0001.MP4").exists());
+        assert!(find_partials(&roll).is_empty());
+        xsd_validate(&roll);
+        reverify_ok(&roll);
+        let reports = PathBuf::from(&d.root).join("20261025_TVC_Test/03_DIT_REPORTS");
+        let map = std::fs::read_to_string(reports.join("20261025_TVC_Test_Day01_CAM_A_R001_CameraReport_RenameMap.csv")).unwrap();
+        assert!(map.contains("PRIVATE/M4ROOT/CLIP/C0001.MP4,PRIVATE/M4ROOT/CLIP/R001_C0001.MP4,"), "{map}");
+        let skipped = std::fs::read_to_string(reports.join("20261025_TVC_Test_Day01_CAM_A_R001_CameraReport_NotCopied.csv")).unwrap();
+        assert!(skipped.contains("DCIM/100MSDCF/DSC00001.JPG"), "{skipped}");
+    }
+    let h = e.history();
+    assert_eq!(h[0].excluded_files, 1);
+
+    // The catalog knows the renamed copy, and a partial card asks no confirmation.
+    let hits = e.search_clips("C0003", 10);
+    assert!(hits.iter().any(|h| h.dest_rel == "PRIVATE/M4ROOT/CLIP/R001_C0003.MP4" && h.copies.iter().all(|c| c.online)), "{hits:?}");
+    let mut rest = request(&card, &[(&imgs[0].mount, Tier::Primary, DeviceKind::Ssd), (&imgs[1].mount, Tier::Primary, DeviceKind::Ssd)], "R002");
+    rest.filter = FileFilter { media: MediaFilter::Photo, ..Default::default() };
+    let pf = e.preflight(&rest);
+    assert!(pf.previously_offloaded.is_some());
+    assert!(!pf.needs_confirmation, "copying the rest of a partly offloaded card is expected");
+    assert_eq!(pf.file_count, 1);
+}
+
+#[test]
+fn only_new_files_skips_clips_from_an_earlier_roll() {
+    use rollvault_core::selection::FileFilter;
+    let t = tempfile::tempdir().unwrap();
+    let Some(imgs) = images(t.path(), &["rvS_ssd1", "rvS_ssd2"], 160) else { return };
+    let card = t.path().join("card");
+    make_sony_card(&card);
+    let e = engine(&t.path().join("data"));
+    let dests = [(&*imgs[0].mount, Tier::Primary, DeviceKind::Ssd), (&*imgs[1].mount, Tier::Primary, DeviceKind::Ssd)];
+    let id = e.start(request(&card, &dests, "S001")).unwrap_or_else(|pf| panic!("{:?}", pf.errors));
+    assert_eq!(wait(&e, &id, Duration::from_secs(120)).phase, JobPhase::Completed);
+
+    // Day two: the card was not formatted; the camera added one clip.
+    std::fs::write(card.join("PRIVATE/M4ROOT/CLIP/C0004.MP4"), bytes(99, 3 * MIB)).unwrap();
+    std::fs::write(card.join("PRIVATE/M4ROOT/CLIP/C0004M01.XML"), bytes(98, 2_000)).unwrap();
+    let plain = e.preflight(&request(&card, &dests, "S002"));
+    assert!(plain.ok, "{:?}", plain.errors);
+    assert!(plain.overlaps.iter().any(|o| o.roll_id == "S001" && o.clips == 3), "{:?}", plain.overlaps);
+    assert!(plain.warnings.iter().any(|w| w.contains("already offloaded in CAM_A / S001")), "{:?}", plain.warnings);
+
+    let mut req = request(&card, &dests, "S002");
+    req.filter = FileFilter { only_new: true, ..Default::default() };
+    let pf = e.preflight(&req);
+    assert!(pf.ok, "{:?}", pf.errors);
+    assert_eq!(pf.file_count, 2, "only the new clip and its XML: {pf:?}");
+    assert!(pf.overlaps.is_empty());
+    let id = e.start(req).unwrap_or_else(|pf| panic!("{:?}", pf.errors));
+    let s = wait(&e, &id, Duration::from_secs(120));
+    assert_eq!(s.phase, JobPhase::Completed, "{:?}", s.errors);
+    let roll = PathBuf::from(&s.dests[0].roll_dir);
+    assert!(files_equal(&card.join("PRIVATE/M4ROOT/CLIP/C0004.MP4"), &roll.join("PRIVATE/M4ROOT/CLIP/C0004.MP4")));
+    assert!(!roll.join("PRIVATE/M4ROOT/CLIP/C0001.MP4").exists());
+    reverify_ok(&roll);
+}
+
+/// Minimal MP4: ftyp, mdat, then an index whose chunk offsets point into mdat.
+fn tiny_mp4(intact: bool) -> Vec<u8> {
+    fn bx(t: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(t);
+        v.extend_from_slice(body);
+        v
+    }
+    let ftyp = bx(b"ftyp", b"XAVC\0\0\0\0XAVCmp42iso2");
+    let mdat = bx(b"mdat", &bytes(5, 64 * 1024));
+    let mut stco = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    stco.extend_from_slice(&((ftyp.len() + 8) as u32).to_be_bytes());
+    let moov = bx(b"moov", &bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &bx(b"stco", &stco))))));
+    if intact { [ftyp, mdat, moov].concat() } else { [ftyp, mdat].concat() }
+}
+
+#[test]
+fn damaged_clips_are_flagged_before_safe_to_eject() {
+    let t = tempfile::tempdir().unwrap();
+    let Some(imgs) = images(t.path(), &["rvT_ssd1", "rvT_ssd2"], 120) else { return };
+    let card = t.path().join("card");
+    let clip = card.join("PRIVATE/M4ROOT/CLIP");
+    std::fs::create_dir_all(&clip).unwrap();
+    std::fs::write(clip.join("C0001.MP4"), tiny_mp4(true)).unwrap();
+    std::fs::write(clip.join("C0002.MP4"), tiny_mp4(false)).unwrap();
+    std::fs::write(clip.join("C0003.RSV"), bytes(7, 10_000)).unwrap();
+    let e = engine(&t.path().join("data"));
+    let mut req = request(
+        &card,
+        &[(&imgs[0].mount, Tier::Primary, DeviceKind::Ssd), (&imgs[1].mount, Tier::Primary, DeviceKind::Ssd)],
+        "T001",
+    );
+    req.generate_report = true;
+    let pf = e.preflight(&req);
+    assert!(pf.ok, "{:?}", pf.errors);
+    assert_eq!(pf.media_issues.len(), 1, "the .RSV is visible before copying");
+    let id = e.start(req).unwrap_or_else(|pf| panic!("{:?}", pf.errors));
+    let s = wait(&e, &id, Duration::from_secs(120));
+    assert_eq!(s.phase, JobPhase::Completed, "copies are perfect even if the clips are not: {:?}", s.errors);
+    let damaged: Vec<&str> = s.media_issues.iter().map(|i| i.rel.as_str()).collect();
+    assert_eq!(damaged, vec!["PRIVATE/M4ROOT/CLIP/C0003.RSV", "PRIVATE/M4ROOT/CLIP/C0002.MP4"], "{:?}", s.media_issues);
+    assert!(s.warnings.iter().any(|w| w.contains("do not format")), "{:?}", s.warnings);
+    // The final history record is written just after the phase changes.
+    let start = Instant::now();
+    let entry = loop {
+        let h = e.history().into_iter().find(|h| h.job_id == id && h.status == JobPhase::Completed);
+        if let Some(h) = h {
+            break h;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "final history record missing");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(entry.media_issues, 2);
+    let html = std::fs::read_to_string(s.report_path.as_ref().unwrap()).unwrap();
+    assert!(html.contains("2 DAMAGED CLIPS") && html.contains("C0002.MP4"));
 }

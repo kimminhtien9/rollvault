@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { X } from "lucide-react";
 
-type Variant = "primary" | "secondary" | "ghost" | "danger" | "good";
+type Variant = "primary" | "secondary" | "ghost" | "danger" | "good" | "warn";
 
 export function Button(props: {
   children: ReactNode;
@@ -21,6 +21,7 @@ export function Button(props: {
     ghost: "text-muted hover:text-ink hover:bg-raised",
     danger: "bg-bad-soft text-bad-ink border border-bad/50 hover:border-bad",
     good: "bg-good text-on-good hover:brightness-110",
+    warn: "bg-warn-soft text-warn-ink border border-warn/60 hover:border-warn",
   };
   return (
     <button
@@ -130,7 +131,7 @@ export function Segmented<T extends string>(props: {
 /** Two-track bar: faint = written, solid = verified. */
 export function DualProgress(props: { write: number; verify: number; tone: "info" | "good" | "bad" | "cascade"; live?: boolean; label: string }) {
   const clamp = (v: number) => Math.max(0, Math.min(100, v));
-  const color = { info: "bg-[#3b82f6]", good: "bg-good", bad: "bg-bad", cascade: "bg-cascade" }[props.tone];
+  const color = { info: "bg-primary-hover", good: "bg-good", bad: "bg-bad", cascade: "bg-cascade" }[props.tone];
   return (
     <div
       role="progressbar"

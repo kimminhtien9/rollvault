@@ -72,6 +72,9 @@ fn report_has_thumbnails_timecode_and_sony_sidecar_data() {
         tool: "RollVault test",
         cancel: &cancel,
         progress: None,
+        excluded: &[],
+        media_issues: &[],
+        notices: vec![],
     };
     let clips = report::collect_clips(&input);
     assert_eq!(clips.len(), 2);

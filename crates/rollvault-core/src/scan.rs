@@ -28,6 +28,19 @@ const JUNK_NAMES: &[&str] = &[
     "$RECYCLE.BIN",
 ];
 
+/// File name of a `/`-separated path.
+pub fn file_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// Lower-case extension without the dot (empty when there is none).
+pub fn ext_lower(rel: &str) -> String {
+    match file_name(rel).rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
 /// macOS / Windows housekeeping files that are never camera data.
 pub fn is_os_junk_name(name: &str) -> bool {
     name.starts_with("._") || JUNK_NAMES.contains(&name) || name.ends_with(PARTIAL_SUFFIX)
@@ -40,6 +53,25 @@ pub struct SourceFile {
     pub size: u64,
     pub mtime: SystemTime,
     pub atime: SystemTime,
+    /// Path relative to the roll folder when it differs from `rel` (file
+    /// renamed or folder layout flattened). Fixed at preflight and journaled,
+    /// so a resumed job always writes the same names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest: Option<String>,
+}
+
+impl SourceFile {
+    /// Where this file goes, relative to the roll folder on every destination.
+    pub fn dest_rel(&self) -> &str {
+        self.dest.as_deref().unwrap_or(&self.rel)
+    }
+
+    pub fn mtime_secs(&self) -> i64 {
+        match self.mtime.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -48,6 +80,11 @@ pub struct SourceDir {
     pub mtime: SystemTime,
 }
 
+/// The card as scanned, and after preflight the copy plan: `files` and
+/// `dirs` then describe what is written (with destination names), while
+/// `excluded` lists the card files a filter left out. `fingerprint` always
+/// identifies the whole card, so resume and repeat-card checks are unaffected
+/// by filtering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceScan {
     pub root: PathBuf,
@@ -58,11 +95,18 @@ pub struct SourceScan {
     pub fingerprint: String,
     pub skipped_junk: Vec<String>,
     pub warnings: Vec<String>,
+    /// Card files not copied because of the file filter.
+    #[serde(default)]
+    pub excluded: Vec<SourceFile>,
 }
 
 impl SourceScan {
     pub fn largest_file(&self) -> u64 {
         self.files.iter().map(|f| f.size).max().unwrap_or(0)
+    }
+
+    pub fn excluded_bytes(&self) -> u64 {
+        self.excluded.iter().map(|f| f.size).sum()
     }
 }
 
@@ -204,7 +248,7 @@ pub fn scan_source(root: &Path) -> Result<SourceScan, ScanError> {
         } else if ft.is_file() {
             let atime = md.accessed().unwrap_or(mtime);
             total += md.len();
-            files.push(SourceFile { rel, size: md.len(), mtime, atime });
+            files.push(SourceFile { rel, size: md.len(), mtime, atime, dest: None });
         } else {
             warnings
                 .borrow_mut()
@@ -230,6 +274,7 @@ pub fn scan_source(root: &Path) -> Result<SourceScan, ScanError> {
         fingerprint: fp,
         skipped_junk: skipped.into_inner(),
         warnings: warnings.into_inner(),
+        excluded: Vec::new(),
     })
 }
 

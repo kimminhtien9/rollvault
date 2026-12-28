@@ -4,20 +4,24 @@
 //! safe-to-eject policy, camera report, crash journal and resume.
 
 use crate::ascmhl::{self, Action, CreatorInfo, FileRecord, Generation, Process};
+use crate::catalog::{Catalog, CatalogDest, CatalogFile, CatalogRoll, ClipHit, Overlap};
 use crate::darwin_io::AlignedBuf;
 use crate::hashing::HashAlgo;
+use crate::integrity::{self, MediaIssue};
 use crate::journal::{self, Journal, JournalEvent};
+use crate::selection::{self, FileFilter, FilterSummary, NamingRule, RenamePreview, is_main_clip};
 use crate::legacy_mhl::{self, LegacyCreator, LegacyEntry};
 use crate::preset::{self, RollMeta};
 use crate::report::{self, ReportBranding, ReportCopy, ReportInput};
-use crate::scan::{self, PARTIAL_SUFFIX, SourceFile, SourceScan};
+use crate::scan::{self, PARTIAL_SUFFIX, SourceFile, SourceScan, file_name};
 use crate::scheduler::{DeviceScheduler, Reservation, RollClaim};
 use crate::tools::{self, SleepGuard, Sound};
 use crate::transfer::{
     self, DEFAULT_CHUNK, DEFAULT_STALL, DestPhase, DestProgress, DestTarget, FaultInjector, SourceProgress, TransferListener,
     TransferRequest,
 };
-use crate::util::run_with_timeout;
+pub use crate::util::human_bytes;
+use crate::util::{Busy, load_json_or_backup, run_with_timeout, supervised, write_atomic};
 use crate::volumes::{DeviceKind, VolumeCache, VolumeInfo};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -102,6 +106,12 @@ pub struct JobRequest {
     /// The user confirmed offloading a card that was already offloaded.
     #[serde(default)]
     pub confirm_repeat_card: bool,
+    /// Which card files to copy (default: the whole card).
+    #[serde(default)]
+    pub filter: FileFilter,
+    /// Destination names and folder layout (default: as on the card).
+    #[serde(default)]
+    pub naming: NamingRule,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,6 +157,19 @@ pub struct Preflight {
     pub previously_offloaded: Option<PreviousOffload>,
     /// Set when `previously_offloaded` must be confirmed before starting.
     pub needs_confirmation: bool,
+    /// Whole card, before the filter.
+    pub card_file_count: usize,
+    pub card_bytes: u64,
+    /// Card files the filter leaves out.
+    pub excluded_count: usize,
+    pub excluded_bytes: u64,
+    pub filter_summary: FilterSummary,
+    pub renamed_count: usize,
+    pub rename_preview: Vec<RenamePreview>,
+    /// Problems visible on the card before copying (Sony .RSV, empty clips).
+    pub media_issues: Vec<MediaIssue>,
+    /// Earlier rolls that already hold clips of this card.
+    pub overlaps: Vec<Overlap>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +258,29 @@ pub struct JobSnapshot {
     pub resumable: bool,
     pub card_ejected: bool,
     pub algo: HashAlgo,
+    /// Card files deliberately not copied (file filter).
+    pub excluded_files: usize,
+    pub excluded_bytes: u64,
+    pub renamed_files: usize,
+    /// Damaged or interrupted clips found after copying.
+    pub media_issues: Vec<MediaIssue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReportDay {
+    pub project: String,
+    pub shoot_date: String,
+    pub rolls: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DayReportOut {
+    /// First written HTML (to open).
+    pub html: String,
+    pub pdf: Option<String>,
+    /// Every HTML written (one per connected drive).
+    pub written: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +308,12 @@ pub struct HistoryEntry {
     pub report_path: Option<String>,
     pub safe_to_eject: bool,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub excluded_files: usize,
+    #[serde(default)]
+    pub renamed_files: usize,
+    #[serde(default)]
+    pub media_issues: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +330,10 @@ pub struct PreparedDest {
     pub volume_name: String,
     pub fs_type: String,
     pub needed_bytes: u64,
+    /// Which volume this is: two drives with the same name swap mount paths
+    /// when they are plugged in again in another order.
+    #[serde(default)]
+    pub volume_uuid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,7 +352,7 @@ struct Prepared {
     layout: Layout,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct DestInfo {
     error: Option<String>,
     mhl: Option<String>,
@@ -311,6 +367,13 @@ struct JobDest {
     spec: PreparedDest,
     progress: Arc<DestProgress>,
     info: Mutex<DestInfo>,
+}
+
+impl JobDest {
+    /// Every file verified and the MHL written.
+    fn complete(&self) -> bool {
+        self.info.lock().map(|i| i.complete).unwrap_or(false)
+    }
 }
 
 #[derive(Default)]
@@ -337,6 +400,7 @@ impl Meter {
     }
 }
 
+#[derive(Clone)]
 struct JobState {
     phase: JobPhase,
     status_text: String,
@@ -350,6 +414,11 @@ struct JobState {
     report_pdf_path: Option<String>,
     card_ejected: bool,
     resumable: bool,
+    media_issues: Vec<MediaIssue>,
+    /// The damage check ran on a complete copy.
+    media_checked: bool,
+    /// Report notices (duplicate clips).
+    notices: Vec<String>,
 }
 
 pub struct Job {
@@ -363,63 +432,8 @@ pub struct Job {
     state: Mutex<JobState>,
     meters: Mutex<HashMap<String, Meter>>,
     report_progress: AtomicUsize,
-}
-
-/// Lock-free copies used by `Job::snapshot`.
-struct JobStateView {
-    phase: JobPhase,
-    status_text: String,
-    errors: Vec<String>,
-    warnings: Vec<String>,
-    created_at: DateTime<Utc>,
-    finished_at: Option<DateTime<Utc>>,
-    safe_to_eject_at: Option<DateTime<Utc>>,
-    report_path: Option<String>,
-    report_pdf_path: Option<String>,
-    card_ejected: bool,
-    resumable: bool,
-}
-
-impl From<&JobState> for JobStateView {
-    fn from(s: &JobState) -> Self {
-        JobStateView {
-            phase: s.phase,
-            status_text: s.status_text.clone(),
-            errors: s.errors.clone(),
-            warnings: s.warnings.clone(),
-            created_at: s.created_at,
-            finished_at: s.finished_at,
-            safe_to_eject_at: s.safe_to_eject_at,
-            report_path: s.report_path.clone(),
-            report_pdf_path: s.report_pdf_path.clone(),
-            card_ejected: s.card_ejected,
-            resumable: s.resumable,
-        }
-    }
-}
-
-struct DestInfoView {
-    error: Option<String>,
-    mhl: Option<String>,
-    legacy: Option<String>,
-    complete: bool,
-    need_bytes: u64,
-    prior_bytes: u64,
-    prior_files: u64,
-}
-
-impl From<&DestInfo> for DestInfoView {
-    fn from(i: &DestInfo) -> Self {
-        DestInfoView {
-            error: i.error.clone(),
-            mhl: i.mhl.clone(),
-            legacy: i.legacy.clone(),
-            complete: i.complete,
-            need_bytes: i.need_bytes,
-            prior_bytes: i.prior_bytes,
-            prior_files: i.prior_files,
-        }
-    }
+    /// Held while the damage check runs (cascade threads may ask at once).
+    media_check: Mutex<()>,
 }
 
 fn push_capped(list: &mut Vec<String>, msg: String) {
@@ -470,18 +484,28 @@ impl Job {
         let set: BTreeSet<&str> = self
             .dests
             .iter()
-            .filter(|d| d.info.lock().map(|i| i.complete).unwrap_or(false))
+            .filter(|d| d.complete())
             .map(|d| d.spec.device_id.as_str())
             .collect();
         set.len()
+    }
+
+    /// The complete copy that is cheapest to read: Tier 1 first, SSD first.
+    fn best_copy(&self) -> Option<usize> {
+        self.dests
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.complete())
+            .min_by_key(|(i, d)| (d.spec.tier != Tier::Primary, d.spec.kind != DeviceKind::Ssd, *i))
+            .map(|(i, _)| i)
     }
 
     pub fn snapshot(&self) -> JobSnapshot {
         // Copy the state and release its lock before touching any other lock
         // (job threads may hold a destination lock while recording an error).
         let st = match self.state.lock() {
-            Ok(g) => JobStateView::from(&*g),
-            Err(p) => JobStateView::from(&*p.into_inner()),
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
         };
         let mut meters = match self.meters.lock() {
             Ok(g) => g,
@@ -501,8 +525,8 @@ impl Job {
         let mut dests = Vec::with_capacity(self.dests.len());
         for (i, d) in self.dests.iter().enumerate() {
             let info = match d.info.lock() {
-                Ok(g) => DestInfoView::from(&*g),
-                Err(p) => DestInfoView::from(&*p.into_inner()),
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
             };
             let p = &d.progress;
             let written = p.bytes_written.load(Ordering::Relaxed);
@@ -593,6 +617,10 @@ impl Job {
             resumable: st.resumable,
             card_ejected: st.card_ejected,
             algo: self.request.algo,
+            excluded_files: scan.excluded.len(),
+            excluded_bytes: scan.excluded_bytes(),
+            renamed_files: scan.files.iter().filter(|f| file_name(f.dest_rel()) != file_name(&f.rel)).count(),
+            media_issues: st.media_issues,
         }
     }
 }
@@ -684,6 +712,12 @@ pub struct VerifyTask {
     state: Mutex<VerifyTaskState>,
 }
 
+impl VerifyTask {
+    fn is_running(&self) -> bool {
+        self.state.lock().map(|s| s.status == VerifyStatus::Running).unwrap_or(false)
+    }
+}
+
 struct VerifyTaskState {
     status: VerifyStatus,
     outcome: Option<crate::reverify::VerifyOutcome>,
@@ -728,6 +762,8 @@ pub struct Engine {
     sleep: Arc<SleepGuard>,
     start_lock: Mutex<()>,
     faults: Mutex<EngineFaults>,
+    /// Loaded on first use (it can be large after a long production).
+    catalog: Mutex<Option<Catalog>>,
 }
 
 struct Claims {
@@ -738,10 +774,7 @@ struct Claims {
 impl Engine {
     pub fn new(cfg: EngineConfig) -> Arc<Engine> {
         let _ = fs::create_dir_all(cfg.data_dir.join("jobs"));
-        let mut history: Vec<HistoryEntry> = fs::read(cfg.data_dir.join("history.json"))
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
+        let mut history: Vec<HistoryEntry> = load_json_or_backup(&cfg.data_dir.join("history.json")).unwrap_or_default();
         for h in history.iter_mut() {
             if h.status.is_active() {
                 h.status = JobPhase::Interrupted;
@@ -760,9 +793,137 @@ impl Engine {
             sleep: SleepGuard::new(),
             start_lock: Mutex::new(()),
             faults: Mutex::new(EngineFaults::default()),
+            catalog: Mutex::new(None),
         });
         e.save_history();
         e
+    }
+
+    /// Run `f` with the offload catalog (loaded from disk on first use).
+    pub fn with_catalog<R>(&self, f: impl FnOnce(&mut Catalog) -> R) -> R {
+        let mut guard = match self.catalog.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let cat = guard.get_or_insert_with(|| Catalog::load(&self.cfg.data_dir));
+        f(cat)
+    }
+
+    /// (project, shoot date) pairs that have rolls in the catalog, newest first.
+    pub fn report_days(&self) -> Vec<ReportDay> {
+        self.with_catalog(|c| c.days())
+            .into_iter()
+            .map(|(project, shoot_date, rolls)| ReportDay { project, shoot_date, rolls })
+            .collect()
+    }
+
+    /// Build the end-of-day report for one project and shoot date and write
+    /// it (HTML, plus PDF when asked and Chrome is present) into the report
+    /// folder of every connected drive used that day.
+    pub fn build_day_report(&self, project: &str, shoot_date: &str, branding: &ReportBranding, want_pdf: bool) -> Result<DayReportOut, String> {
+        let tool = format!("{TOOL_NAME} {}", self.cfg.tool_version);
+        let (html, mut dirs) = self.with_catalog(|c| {
+            let rolls = c.rolls_for_day(project, shoot_date);
+            let dirs: Vec<String> = rolls.iter().flat_map(|r| r.report_dirs.iter().cloned()).collect();
+            let html = (!rolls.is_empty()).then(|| {
+                crate::day_report::render(&crate::day_report::DayReportInput {
+                    project,
+                    shoot_date,
+                    rolls,
+                    branding,
+                    tool: &tool,
+                    generated: Local::now(),
+                })
+            });
+            (html, dirs)
+        });
+        let html = html.ok_or_else(|| l!("No offloaded rolls for {} on {}", "Không có roll nào của {} ngày {}", project, shoot_date))?;
+        dirs.sort();
+        dirs.dedup();
+        let name = crate::day_report::file_name(project, shoot_date);
+        let tmp = std::env::temp_dir().join(format!("rollvault-day-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let tmp_html = tmp.join(format!("{name}.html"));
+        fs::write(&tmp_html, html).map_err(|e| e.to_string())?;
+        let mut warnings = Vec::new();
+        let tmp_pdf = if want_pdf {
+            let p = tmp.join(format!("{name}.pdf"));
+            match tools::html_to_pdf(&tmp_html, &p) {
+                Ok(()) => Some(p),
+                Err(e) => {
+                    warnings.push(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut written = Vec::new();
+        for dir in &dirs {
+            let dir = PathBuf::from(dir);
+            if !dir.parent().is_some_and(VolumeCache::is_responsive) {
+                continue;
+            }
+            let label = dir.display().to_string();
+            let res = self.publish_report(dir, &tmp_html, tmp_pdf.as_deref());
+            match res {
+                Some(Ok(x)) => written.push(x),
+                Some(Err(e)) => warnings.push(format!("{label}: {e}")),
+                None => warnings.push(l!("A drive stopped responding while the day report was written", "Một ổ ngừng phản hồi khi đang ghi báo cáo ngày")),
+            }
+        }
+        if written.is_empty() {
+            // No drive of that day is connected: keep it in the app data.
+            let saved = self
+                .publish_report(self.cfg.data_dir.join("day-reports"), &tmp_html, tmp_pdf.as_deref())
+                .ok_or_else(|| l!("Drive not responding", "Ổ không phản hồi"))?
+                .map_err(|e| e.to_string())?;
+            warnings.push(l!(
+                "No drive used that day is connected; the report was saved in the app data folder.",
+                "Không có ổ nào của ngày đó đang cắm; báo cáo được lưu trong thư mục dữ liệu của app."
+            ));
+            written.push(saved);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(DayReportOut {
+            html: written[0].0.display().to_string(),
+            pdf: written[0].1.as_ref().map(|p| p.display().to_string()),
+            written: written.iter().map(|(h, _)| h.display().to_string()).collect(),
+            warnings,
+        })
+    }
+
+    /// Copy a finished report into `dir`; returns where it landed. `None`:
+    /// the drive stopped responding.
+    fn publish_report(&self, dir: PathBuf, html: &Path, pdf: Option<&Path>) -> Option<std::io::Result<(PathBuf, Option<PathBuf>)>> {
+        let (html, pdf) = (html.to_path_buf(), pdf.map(Path::to_path_buf));
+        supervised(self.stall_timeout(), move |b| {
+            let _g = b.enter();
+            fs::create_dir_all(&dir)?;
+            let publish = |from: &Path| -> std::io::Result<PathBuf> {
+                let to = dir.join(from.file_name().unwrap_or_default());
+                write_atomic(&to, &fs::read(from)?, true)?;
+                Ok(to)
+            };
+            Ok((publish(&html)?, pdf.as_deref().map(publish).transpose()?))
+        })
+    }
+
+    /// Search every offloaded roll for clips. Each copy is marked online when
+    /// its destination drive answers right now.
+    pub fn search_clips(&self, query: &str, limit: usize) -> Vec<ClipHit> {
+        let mut hits = self.with_catalog(|c| c.search(query, limit.clamp(1, 1000)));
+        let mut roots: HashMap<String, bool> = HashMap::new();
+        for h in hits.iter_mut() {
+            for c in h.copies.iter_mut() {
+                // The roll folder answering is enough; never stat every file of a NAS.
+                let online = *roots
+                    .entry(c.roll_dir.clone())
+                    .or_insert_with(|| VolumeCache::is_responsive(Path::new(&c.roll_dir)));
+                c.online = online && c.complete;
+            }
+        }
+        hits
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -808,7 +969,7 @@ impl Engine {
         let verifies = self
             .verifies
             .lock()
-            .map(|v| v.iter().any(|t| t.state.lock().map(|s| s.status == VerifyStatus::Running).unwrap_or(false)))
+            .map(|v| v.iter().any(|t| t.is_running()))
             .unwrap_or(false);
         jobs || verifies
     }
@@ -822,7 +983,7 @@ impl Engine {
             return Err(l!("This folder has no ASC MHL history (ascmhl folder). Pick the roll folder itself.", "Thư mục này không có lịch sử ASC MHL (thư mục ascmhl). Hãy chọn đúng thư mục roll."));
         }
         if let Ok(v) = self.verifies.lock()
-            && v.iter().any(|t| t.root == root && t.state.lock().map(|s| s.status == VerifyStatus::Running).unwrap_or(false))
+            && v.iter().any(|t| t.root == root && t.is_running())
         {
             return Err(l!("This folder is already being verified", "Thư mục này đang được verify"));
         }
@@ -848,9 +1009,18 @@ impl Engine {
             .name("rv-reverify".into())
             .spawn(move || {
                 let _awake = engine.sleep.acquire();
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::reverify::verify_folder(&task.root, &engine.cfg.tool_version, &author, &task.cancel, &task.progress)
-                }));
+                let (worker, version) = (task.clone(), engine.cfg.tool_version.clone());
+                let res = supervised(engine.stall_timeout(), move |b| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::reverify::verify_folder_tracked(&worker.root, &version, &author, &worker.cancel, &worker.progress, b)
+                    }))
+                });
+                let res = res.unwrap_or_else(|| {
+                    // Should the drive come back, the abandoned thread stops
+                    // instead of writing a generation nobody waits for.
+                    task.cancel.store(true, Ordering::Relaxed);
+                    Ok(Err(l!("The drive stopped responding while verifying", "Ổ ngừng phản hồi khi đang verify")))
+                });
                 let mut st = task.state.lock().expect("verify state");
                 st.finished_at = Some(Utc::now());
                 match res {
@@ -919,7 +1089,7 @@ impl Engine {
 
     pub fn dismiss_verify(&self, id: &str) {
         if let Ok(mut v) = self.verifies.lock() {
-            v.retain(|t| t.id != id || t.state.lock().map(|s| s.status == VerifyStatus::Running).unwrap_or(true));
+            v.retain(|t| t.id != id || t.is_running());
         }
     }
 
@@ -957,17 +1127,16 @@ impl Engine {
     }
 
     fn save_history(&self) {
-        let Ok(h) = self.history.lock() else { return };
-        let mut list = h.clone();
-        drop(h);
+        // Held until the file is written: two jobs finishing together must
+        // not write over each other or save an older list last.
+        let Ok(mut list) = self.history.lock() else { return };
         list.sort_by_key(|e| std::cmp::Reverse(e.created_at));
         list.truncate(2000);
-        let path = self.cfg.data_dir.join("history.json");
-        let tmp = self.cfg.data_dir.join(".history.json.tmp");
-        if let Ok(data) = serde_json::to_vec_pretty(&list)
-            && fs::write(&tmp, data).is_ok()
-        {
-            let _ = fs::rename(&tmp, &path);
+        let res = serde_json::to_vec_pretty(&*list)
+            .map_err(std::io::Error::other)
+            .and_then(|data| write_atomic(&self.cfg.data_dir.join("history.json"), &data, true));
+        if let Err(e) = res {
+            eprintln!("[rollvault] cannot save the history: {e}");
         }
     }
 
@@ -983,6 +1152,13 @@ impl Engine {
     /// (app data only, never anything on a card or destination). Running
     /// jobs and unknown ids are skipped. Returns how many entries went away.
     pub fn delete_history(&self, ids: &[String]) -> usize {
+        self.forget_jobs(ids, true)
+    }
+
+    /// `forget_catalog`: also drop the jobs from the offload catalog (a user
+    /// deleting entries). Auto-clean keeps them, so clip search and "only new
+    /// files" still know about rolls whose journals were cleaned up.
+    fn forget_jobs(&self, ids: &[String], forget_catalog: bool) -> usize {
         let running: Vec<String> = self
             .jobs
             .lock()
@@ -1005,12 +1181,18 @@ impl Engine {
             jobs.retain(|j| !removed.contains(&j.id) || j.phase().is_active());
         }
         self.save_history();
+        if forget_catalog {
+            self.with_catalog(|c| {
+                for id in &removed {
+                    c.remove(&self.cfg.data_dir, id);
+                }
+            });
+        }
         for id in &removed {
             // Ids come from our own history file, but that file is editable:
             // only ever delete a direct child of `<data>/jobs`.
-            let mut parts = Path::new(id).components();
-            if matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None)) {
-                let _ = fs::remove_dir_all(crate::journal::job_dir(&self.cfg.data_dir, id));
+            if journal::is_valid_id(id) {
+                let _ = fs::remove_dir_all(journal::job_dir(&self.cfg.data_dir, id));
             }
         }
         removed.len()
@@ -1034,7 +1216,7 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
-        self.delete_history(&old)
+        self.forget_jobs(&old, false)
     }
 
     /// Eject the card a job read from. Refused while the card is being read.
@@ -1051,12 +1233,48 @@ impl Engine {
         if vol.internal {
             return Err(l!("The source is on the internal drive; nothing to eject", "Nguồn nằm trên ổ trong của máy, không eject"));
         }
-        crate::volumes::eject(&vol.mount_point)?;
+        self.eject_volume(&vol.mount_point)?;
         if let Ok(mut st) = job.state.lock() {
             st.card_ejected = true;
         }
-        self.volumes.forget();
         Ok(())
+    }
+
+    /// Eject a volume, unless a running job or re-verify still needs it (or
+    /// another volume on the same physical drive, which goes away with it).
+    pub fn eject_volume(&self, mount: &str) -> Result<(), String> {
+        let path = PathBuf::from(mount);
+        let probe = path.clone();
+        let device = run_with_timeout(Duration::from_secs(2), move || crate::darwin_io::statfs(&probe).is_ok())
+            .unwrap_or(false)
+            .then(|| self.volumes.volume_for_path(&path))
+            .flatten()
+            .filter(|v| !v.network)
+            .map(|v| v.device_id)
+            .unwrap_or_default();
+        if let Some(user) = self.volume_user(&path, &device) {
+            return Err(l!("The drive is in use by {} and cannot be ejected yet", "Ổ đang được {} sử dụng, chưa thể eject", user));
+        }
+        let res = crate::volumes::eject(mount);
+        self.volumes.forget();
+        res
+    }
+
+    /// The running work that needs this mount or physical device, if any.
+    fn volume_user(&self, mount: &Path, device: &str) -> Option<String> {
+        let uses = |path: &Path, dev: &str| path.starts_with(mount) || (!device.is_empty() && dev == device);
+        let jobs: Vec<Arc<Job>> = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
+        for j in jobs.iter().filter(|j| j.phase().is_active()) {
+            // The card is free once the job works from the SSD copy.
+            let reads_card = !matches!(j.phase(), JobPhase::Cascading | JobPhase::Reporting);
+            if (reads_card && uses(Path::new(&j.request.source), &j.prepared.layout.source_device))
+                || j.dests.iter().any(|d| uses(&d.spec.root, &d.spec.device_id))
+            {
+                return Some(j.label());
+            }
+        }
+        let verifies: Vec<Arc<VerifyTask>> = self.verifies.lock().map(|v| v.clone()).unwrap_or_default();
+        verifies.iter().find(|t| t.is_running() && uses(&t.root, "")).map(|t| l!("Re-verify of {}", "tác vụ Verify lại {}", t.root.display()))
     }
 
     fn notify(&self, sound: Sound, title: &str, body: &str) {
@@ -1135,23 +1353,69 @@ impl Engine {
                 .unwrap_or_else(|| source.display().to_string());
             pf.source_device_id = source_vol.as_ref().map(|v| v.device_id.clone()).unwrap_or_default();
             pf.card_vendor = scan::detect_card_vendor(&source).map(str::to_string);
-            let src = source.clone();
-            match run_with_timeout(Duration::from_secs(120), move || scan::scan_source(&src)) {
-                None => err(&mut pf, l!("Scanning the card took over 2 minutes; the source may be hung", "Quét thẻ quá 2 phút, ổ nguồn có thể bị treo")),
-                Some(Err(e)) => err(&mut pf, e.to_string()),
-                Some(Ok(s)) => {
+            match scan_with_deadline(&source) {
+                Err(e) => err(&mut pf, e),
+                Ok(mut s) => {
                     if s.files.is_empty() {
                         err(&mut pf, l!("The source has no files to copy", "Nguồn không có file nào để chép"));
+                    }
+                    pf.card_file_count = s.files.len();
+                    pf.card_bytes = s.total_bytes;
+                    pf.fingerprint = s.fingerprint.clone();
+                    for w in &s.warnings {
+                        push_capped(&mut pf.warnings, w.clone());
+                    }
+                    // Visible from the file list alone: say it while the card is in hand.
+                    pf.media_issues = integrity::card_level_issues(&s.files);
+                    if !pf.media_issues.is_empty() {
+                        let names: Vec<String> = pf.media_issues.iter().take(4).map(MediaIssue::line).collect();
+                        push_capped(
+                            &mut pf.warnings,
+                            l!(
+                                "Interrupted or empty recordings on this card: {}. Keep the card and do not format it until the camera team has checked these clips.",
+                                "Thẻ có bản ghi bị ngắt hoặc rỗng: {}. Giữ thẻ, chưa format cho tới khi đội camera kiểm tra các clip này.",
+                                names.join("; ")
+                            ),
+                        );
+                    }
+                    let planned = self.with_catalog(|c| selection::plan(&s, &req.filter, &req.naming, &req.meta, &|f| c.safely_offloaded(f)));
+                    match planned {
+                        Err(e) => err(&mut pf, e),
+                        Ok(plan) => {
+                            for w in &plan.warnings {
+                                push_capped(&mut pf.warnings, w.clone());
+                            }
+                            pf.excluded_count = plan.excluded.len();
+                            pf.excluded_bytes = plan.excluded.iter().map(|f| f.size).sum();
+                            pf.filter_summary = plan.summary.clone();
+                            pf.renamed_count = plan.renamed;
+                            pf.rename_preview = plan.preview.clone();
+                            s.total_bytes = plan.files.iter().map(|f| f.size).sum();
+                            s.files = plan.files;
+                            s.dirs = plan.dirs;
+                            s.excluded = plan.excluded;
+                            if pf.excluded_count > 0 {
+                                push_capped(
+                                    &mut pf.warnings,
+                                    l!(
+                                        "Partial offload: {} card file(s) ({}) will NOT be copied because of the file filter ({}). They stay only on the card.",
+                                        "Offload một phần: {} file trên thẻ ({}) sẽ KHÔNG được chép do bộ lọc ({}). Các file này chỉ còn trên thẻ.",
+                                        pf.excluded_count,
+                                        human_bytes(pf.excluded_bytes),
+                                        filter_reasons(&pf.filter_summary)
+                                    ),
+                                );
+                                if s.files.is_empty() && pf.card_file_count > 0 {
+                                    err(&mut pf, l!("The file filter leaves nothing to copy", "Bộ lọc loại hết, không còn file nào để chép"));
+                                }
+                            }
+                        }
                     }
                     pf.file_count = s.files.len();
                     pf.dir_count = s.dirs.len();
                     pf.total_bytes = s.total_bytes;
                     pf.largest_file = s.largest_file();
-                    pf.fingerprint = s.fingerprint.clone();
                     pf.clip_count = s.files.iter().filter(|f| report::is_clip(&f.rel)).count();
-                    for w in &s.warnings {
-                        push_capped(&mut pf.warnings, w.clone());
-                    }
                     scan_result = Some(s);
                 }
             }
@@ -1171,16 +1435,53 @@ impl Engine {
                 roll_id: prev.meta.roll_id.clone(),
                 finished_at: prev.finished_at,
             });
-            pf.needs_confirmation = !req.confirm_repeat_card;
+            // Copying the rest of a card offloaded with a filter is expected.
+            let partial_before = prev.excluded_files > 0;
+            pf.needs_confirmation = !req.confirm_repeat_card && !partial_before;
             push_capped(
                 &mut pf.warnings,
-                l!(
-                    "This card was already offloaded as {} / {}. You may have re-inserted an old card.",
-                    "Thẻ này đã được offload trước đó thành {} / {}. Có thể bạn đang cắm lại thẻ cũ.",
-                    prev.meta.camera_id,
-                    prev.meta.roll_id
-                ),
+                if partial_before {
+                    l!(
+                        "This card was partly offloaded before as {} / {} ({} file(s) left on the card by the filter).",
+                        "Thẻ này đã được offload một phần thành {} / {} ({} file còn lại trên thẻ do bộ lọc).",
+                        prev.meta.camera_id,
+                        prev.meta.roll_id,
+                        prev.excluded_files
+                    )
+                } else {
+                    l!(
+                        "This card was already offloaded as {} / {}. You may have re-inserted an old card.",
+                        "Thẻ này đã được offload trước đó thành {} / {}. Có thể bạn đang cắm lại thẻ cũ.",
+                        prev.meta.camera_id,
+                        prev.meta.roll_id
+                    )
+                },
             );
+        }
+
+        // Clips of this card already copied in other rolls (card not formatted,
+        // or the same card offloaded twice under different roll IDs).
+        if let Some(s) = &scan_result {
+            let skip = pf.previously_offloaded.as_ref().map(|p| p.job_id.clone());
+            let overlaps: Vec<Overlap> = self
+                .with_catalog(|c| c.overlaps(&s.files, is_main_clip, None))
+                .into_iter()
+                .filter(|o| Some(&o.job_id) != skip.as_ref())
+                .collect();
+            for o in overlaps.iter().take(3) {
+                push_capped(
+                    &mut pf.warnings,
+                    l!(
+                        "{} clip(s) on this card were already offloaded in {} / {} ({}). Turn on \"Only new files\" to skip them.",
+                        "{} clip trên thẻ này đã được offload ở {} / {} ({}). Bật \"Chỉ file mới\" để bỏ qua.",
+                        o.clips,
+                        o.camera_id,
+                        o.roll_id,
+                        o.created_at.with_timezone(&Local).format("%d/%m %H:%M")
+                    ),
+                );
+            }
+            pf.overlaps = overlaps;
         }
 
         // Destinations
@@ -1206,10 +1507,14 @@ impl Engine {
                 needed_bytes: 0,
                 problems: Vec::new(),
             };
-            if !root.is_dir() {
-                problems.push(l!("Destination drive or folder not found (removed?)", "Ổ hoặc thư mục đích không tồn tại (đã rút?)"));
-            } else if !VolumeCache::is_responsive(&root) {
-                problems.push(l!("Destination not responding (macOS may be asking for access, or the drive is hung)", "Ổ đích không phản hồi (macOS đang xin quyền truy cập hoặc ổ bị treo)"));
+            if !VolumeCache::is_responsive(&root) {
+                let r = root.clone();
+                let missing = run_with_timeout(Duration::from_secs(2), move || !r.is_dir()).unwrap_or(false);
+                problems.push(if missing {
+                    l!("Destination drive or folder not found (removed?)", "Ổ hoặc thư mục đích không tồn tại (đã rút?)")
+                } else {
+                    l!("Destination not responding (macOS may be asking for access, or the drive is hung)", "Ổ đích không phản hồi (macOS đang xin quyền truy cập hoặc ổ bị treo)")
+                });
             } else {
                 let canon = fs::canonicalize(&root).unwrap_or(root.clone());
                 let vol = self.volumes.volume_for_path(&canon);
@@ -1283,11 +1588,15 @@ impl Engine {
                     }
                     if problems.is_empty() {
                         let probe = canon.join(format!(".rollvault-write-test-{}", uuid::Uuid::new_v4()));
-                        match fs::write(&probe, b"rv") {
-                            Ok(()) => {
+                        let written = run_with_timeout(Duration::from_secs(15), move || {
+                            fs::write(&probe, b"rv").map(|()| {
                                 let _ = fs::remove_file(&probe);
-                            }
-                            Err(e) => problems.push(l!("Cannot write to the drive: {}", "Không ghi được vào ổ: {}", transfer::describe_io(&e))),
+                            })
+                        });
+                        match written {
+                            Some(Ok(())) => {}
+                            Some(Err(e)) => problems.push(l!("Cannot write to the drive: {}", "Không ghi được vào ổ: {}", transfer::describe_io(&e))),
+                            None => problems.push(l!("Drive not responding", "Ổ không phản hồi")),
                         }
                     }
                     if check.kind == DeviceKind::Network {
@@ -1309,6 +1618,7 @@ impl Engine {
                         volume_name: check.volume_name.clone(),
                         fs_type: check.fs_type.clone(),
                         needed_bytes: check.needed_bytes,
+                        volume_uuid: vol.as_ref().and_then(|v| v.volume_uuid.clone()),
                     });
                 }
             }
@@ -1460,9 +1770,13 @@ impl Engine {
                 report_pdf_path: None,
                 card_ejected: false,
                 resumable: false,
+                media_issues: Vec::new(),
+                media_checked: false,
+                notices: Vec::new(),
             }),
             meters: Mutex::new(HashMap::new()),
             report_progress: AtomicUsize::new(0),
+            media_check: Mutex::new(()),
         })
     }
 
@@ -1496,6 +1810,9 @@ impl Engine {
 
     /// Resume an interrupted, cancelled or failed job from its journal.
     pub fn resume(self: &Arc<Self>, job_id: &str) -> Result<String, String> {
+        if !journal::is_valid_id(job_id) {
+            return Err(l!("Job not found", "Không tìm thấy job"));
+        }
         let _guard = self.start_lock.lock().expect("start lock");
         if let Some(j) = self.find(job_id)
             && j.phase().is_active()
@@ -1526,28 +1843,36 @@ impl Engine {
             }
         }
 
+        self.volumes.forget();
+        let files = Arc::new(scan.files.clone());
         // Re-check on-disk state of every destination that is not complete.
         for (d, spec) in layout.dests.iter().enumerate() {
             if complete[d] {
                 continue;
             }
-            if !spec.root.is_dir() {
+            if !VolumeCache::is_responsive(&spec.root) {
                 return Err(l!("{} is not connected. Reconnect it and try again.", "{} không có mặt. Hãy cắm lại ổ rồi thử lại.", spec.volume_name));
             }
-            for (fi, f) in scan.files.iter().enumerate() {
-                let (temp, fin) = transfer::dest_paths(&spec.roll_dir, &f.rel, fi);
-                let _ = fs::remove_file(&temp);
-                let ok_on_disk = fs::metadata(&fin).map(|m| m.len() == f.size).unwrap_or(false);
-                if run.verified[d][fi].is_some() && !ok_on_disk {
-                    run.verified[d][fi] = None;
-                }
-                if run.verified[d][fi].is_none() && fin.exists() {
-                    // Renamed after verification but the journal line was lost
-                    // in the crash; it is ours (the roll folder is exclusive).
-                    let _ = fs::remove_file(&fin);
+            // Files are deleted below: be certain this is the same drive, not
+            // another one with the same name mounted in its place.
+            let now = self.volumes.volume_for_path(&spec.root).and_then(|v| v.volume_uuid);
+            if spec.volume_uuid.is_some() && now != spec.volume_uuid {
+                return Err(l!(
+                    "The drive at {} is not the one this job was writing to (same name, different drive). Connect the original {} and try again.",
+                    "Ổ tại {} không phải ổ mà job này đang ghi (trùng tên, khác ổ). Hãy cắm đúng ổ {} ban đầu rồi thử lại.",
+                    spec.root.display(),
+                    spec.volume_name
+                ));
+            }
+            let had: Vec<bool> = run.verified[d].iter().map(Option::is_some).collect();
+            let (roll_dir, list) = (spec.roll_dir.clone(), files.clone());
+            let kept = supervised(self.stall_timeout(), move |b| recheck_roll(&roll_dir, &list, &had, b))
+                .ok_or_else(|| l!("{}: the drive stopped responding", "{}: ổ ngừng phản hồi", spec.volume_name))?;
+            for (slot, keep) in run.verified[d].iter_mut().zip(kept) {
+                if !keep {
+                    *slot = None;
                 }
             }
-            remove_partials(&spec.roll_dir);
         }
 
         let primary_incomplete = layout.dests.iter().enumerate().any(|(d, s)| s.tier == Tier::Primary && !complete[d]);
@@ -1557,7 +1882,7 @@ impl Engine {
             if !VolumeCache::is_responsive(&src) {
                 return Err(l!("Insert the original source card to resume the Tier 1 copy", "Cần cắm lại đúng thẻ nguồn để tiếp tục chép Tier 1"));
             }
-            let rescanned = scan::scan_source(&src).map_err(|e| e.to_string())?;
+            let rescanned = scan_with_deadline(&src)?;
             if rescanned.fingerprint != scan.fingerprint {
                 return Err(l!("The inserted card differs from the original (file list or dates changed). Cannot resume.", "Thẻ đang cắm khác với thẻ ban đầu (danh sách file hoặc thời gian sửa đổi khác). Không thể tiếp tục."));
             }
@@ -1629,6 +1954,9 @@ impl Engine {
             report_path: snap.report_path.clone(),
             safe_to_eject: snap.safe_to_eject,
             errors: snap.errors.clone(),
+            excluded_files: snap.excluded_files,
+            renamed_files: snap.renamed_files,
+            media_issues: snap.media_issues.len(),
         });
     }
 
@@ -1653,11 +1981,20 @@ impl Engine {
         if first {
             journal.event(&JournalEvent::SafeToEject { t: Utc::now() });
             journal.log(&format!("SAFE TO EJECT: {copies} verified copies on {copies} different drives"));
-            self.notify(
-                Sound::SafeToEject,
-                &l!("Safe to eject {}", "An toàn rút thẻ {}", job.label()),
-                &l!("{} verified copies on {} different drives.", "{} bản đã verify trên {} ổ khác nhau.", copies, copies),
-            );
+            let damaged = job.state.lock().map(|s| s.media_issues.len()).unwrap_or(0);
+            let excluded = job.prepared.scan.excluded.len();
+            let mut body = l!("{} verified copies on {} different drives.", "{} bản đã verify trên {} ổ khác nhau.", copies, copies);
+            if excluded > 0 {
+                body.push(' ');
+                body.push_str(&l!("{} card file(s) were not copied (filter).", "{} file trên thẻ không được chép (bộ lọc).", excluded));
+            }
+            if damaged > 0 {
+                body.push(' ');
+                body.push_str(&l!("{} damaged clip(s): keep the card, do not format it.", "{} clip hỏng: giữ thẻ, không format.", damaged));
+                self.notify(Sound::Error, &l!("Copies verified, but damaged clips on {}", "Đã đủ bản sao, nhưng có clip hỏng trên {}", job.label()), &body);
+            } else {
+                self.notify(Sound::SafeToEject, &l!("Safe to eject {}", "An toàn rút thẻ {}", job.label()), &body);
+            }
         }
     }
 
@@ -1672,9 +2009,13 @@ impl Engine {
             }
         };
         if !resumed {
-            let _ = journal.write_json("request.json", &job.request);
-            let _ = journal.write_json("layout.json", &job.prepared.layout);
-            let _ = journal.write_json("scan.json", &job.prepared.scan);
+            let saved = journal
+                .write_json("request.json", &job.request)
+                .and_then(|_| journal.write_json("layout.json", &job.prepared.layout))
+                .and_then(|_| journal.write_json("scan.json", &job.prepared.scan));
+            if let Err(e) = saved {
+                job.warn(l!("Cannot save the job plan ({}): this job cannot be resumed if it is interrupted", "Không lưu được kế hoạch job ({}): job này không thể Tiếp tục nếu bị ngắt", e));
+            }
         }
         journal.log(&format!(
             "{} {}: {} files, {} -> {} destinations",
@@ -1692,10 +2033,15 @@ impl Engine {
         let run = Arc::new(Mutex::new(run));
         self.run_primary(job, &run, &journal);
         if !job.cancelled() {
+            self.ensure_media_checked(job, &run, &journal);
             self.run_cascades(job, &run, &journal);
         }
-        if !job.cancelled() && job.request.generate_report && job.complete_devices() > 0 {
-            self.run_report(job, &run, &journal);
+        if !job.cancelled() && job.complete_devices() > 0 {
+            self.ensure_media_checked(job, &run, &journal);
+            self.write_file_lists(job, &run, &journal);
+            if job.request.generate_report {
+                self.run_report(job, &run, &journal);
+            }
         }
         self.finish(job, &run, &journal);
     }
@@ -1726,7 +2072,7 @@ impl Engine {
     fn make_dirs(&self, job: &Job, g: usize) -> Result<(), String> {
         let roll = job.dests[g].spec.roll_dir.clone();
         let dirs: Vec<String> = job.prepared.scan.dirs.iter().map(|d| d.rel.clone()).collect();
-        match crate::util::supervised(self.stall_timeout(), move |b| {
+        match supervised(self.stall_timeout(), move |b| {
             let _g = b.enter();
             create_dirs(&roll, &dirs)
         }) {
@@ -1743,7 +2089,7 @@ impl Engine {
             .dests
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.spec.tier == Tier::Primary && !d.info.lock().map(|x| x.complete).unwrap_or(false))
+            .filter(|(_, d)| d.spec.tier == Tier::Primary && !d.complete())
             .map(|(i, _)| i)
             .collect();
         if primaries.is_empty() {
@@ -1821,6 +2167,7 @@ impl Engine {
                 chunk_size: DEFAULT_CHUNK,
                 retry_failed: true,
                 stall_timeout: self.stall_timeout(),
+                read_dest_names: false,
             };
             let out = transfer::run_transfer(&req);
             drop(permit);
@@ -1863,7 +2210,170 @@ impl Engine {
         for &g in &primaries {
             self.seal_dest(job, g, run, journal, Process::Transfer, Action::Original, None);
         }
+        // Before "safe to eject": a DIT who hears it may format the card.
+        self.ensure_media_checked(job, run, journal);
         self.update_safe_to_eject(job, run, journal);
+    }
+
+    /// Look for damaged or interrupted clips on a complete copy (never the
+    /// card), once per job. Also flags clips whose content was already
+    /// offloaded under another name.
+    fn ensure_media_checked(&self, job: &Arc<Job>, run: &Mutex<RunState>, journal: &Journal) {
+        let _one_at_a_time = match job.media_check.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if job.state.lock().map(|s| s.media_checked).unwrap_or(true) {
+            return;
+        }
+        let Some(best) = job.best_copy() else { return };
+        let previous_text = job.state.lock().map(|s| s.status_text.clone()).unwrap_or_default();
+        job.set_text(l!("Checking clips for damage", "Đang kiểm tra clip hỏng"));
+        let root = job.dests[best].spec.roll_dir.clone();
+        let files = job.files.clone();
+        let mut issues = integrity::card_level_issues(&files);
+        let checked = supervised(self.stall_timeout(), move |b| {
+            let mut out = Vec::new();
+            for f in files.iter().filter(|f| integrity::is_bmff(&f.rel)) {
+                let _g = b.enter();
+                if let Ok(Some(i)) = integrity::check_file(&root.join(f.dest_rel()), f) {
+                    out.push(i);
+                }
+            }
+            out
+        });
+        let Some(found) = checked else {
+            job.warn(l!(
+                "{}: the drive stopped responding while clips were checked for damage",
+                "{}: ổ ngừng phản hồi khi đang kiểm tra clip hỏng",
+                job.dests[best].spec.volume_name
+            ));
+            job.set_text(previous_text);
+            return;
+        };
+        for i in found {
+            if !issues.iter().any(|x| x.rel == i.rel) {
+                issues.push(i);
+            }
+        }
+        let duplicates = self.content_duplicates(job, run);
+        for d in &duplicates {
+            journal.log(&format!("DUPLICATE: {d}"));
+            job.warn(d.clone());
+        }
+        for i in &issues {
+            journal.log(&format!("DAMAGED: {} ({:?}): {}", i.rel, i.kind, i.detail));
+        }
+        let n = issues.len();
+        let lines: Vec<String> = issues.iter().take(5).map(MediaIssue::line).collect();
+        if let Ok(mut st) = job.state.lock() {
+            st.media_issues = issues;
+            st.media_checked = true;
+            st.status_text = previous_text;
+            st.notices = duplicates;
+        }
+        if n > 0 {
+            job.warn(l!(
+                "{} damaged or interrupted clip(s): {}. The copies match the card exactly; the clips were already broken on it. Keep the card and do not format it.",
+                "{} clip hỏng hoặc bị ngắt: {}. Bản sao khớp hoàn toàn với thẻ; clip đã hỏng sẵn trên thẻ. Giữ thẻ, không format.",
+                n,
+                lines.join("; ")
+            ));
+        }
+    }
+
+    /// Clips with the same content as a clip of another roll but a different
+    /// card name or date (same-name re-offloads are reported at preflight).
+    fn content_duplicates(&self, job: &Job, run: &Mutex<RunState>) -> Vec<String> {
+        let hashes = run.lock().map(|r| r.hashes.clone()).unwrap_or_default();
+        let algo = job.request.algo;
+        self.with_catalog(|c| {
+            let mut out = Vec::new();
+            let mut count = 0usize;
+            for (fi, f) in job.files.iter().enumerate() {
+                if !is_main_clip(&f.rel) {
+                    continue;
+                }
+                let Some(Some(h)) = hashes.get(fi) else { continue };
+                let card_name = file_name(&f.rel);
+                let other = c.same_content(algo, h, &job.id).into_iter().find(|(_, cf)| {
+                    !(file_name(&cf.rel).eq_ignore_ascii_case(card_name) && cf.mtime == f.mtime_secs())
+                });
+                if let Some((r, cf)) = other {
+                    count += 1;
+                    if out.len() < 5 {
+                        out.push(l!(
+                            "{} has the same content as {} in {} / {}",
+                            "{} trùng nội dung với {} ở {} / {}",
+                            file_name(f.dest_rel()),
+                            cf.name(),
+                            r.meta.camera_id,
+                            r.meta.roll_id
+                        ));
+                    }
+                }
+            }
+            if count > out.len() {
+                out.push(l!("…and {} more duplicate clip(s)", "…và {} clip trùng khác", count - out.len()));
+            }
+            out
+        })
+    }
+
+    /// `RenameMap.csv` (card name → destination name, with checksum) and
+    /// `NotCopied.csv` (files the filter left on the card), written next to
+    /// the camera report on every complete copy, whether or not a report is
+    /// generated: they are the paper trail of a renamed or partial roll.
+    fn write_file_lists(&self, job: &Arc<Job>, run: &Mutex<RunState>, journal: &Journal) {
+        let scan = &job.prepared.scan;
+        let any_renamed = scan.files.iter().any(|f| f.dest.is_some());
+        if !any_renamed && scan.excluded.is_empty() {
+            return;
+        }
+        let hashes = run.lock().map(|r| r.hashes.clone()).unwrap_or_default();
+        let base = report::report_file_name(&job.request.meta);
+        let mut docs: Vec<(String, String)> = Vec::new();
+        if any_renamed {
+            let mut csv = format!("card_path,destination_path,size_bytes,{}\n", job.request.algo.label());
+            for (fi, f) in scan.files.iter().enumerate().filter(|(_, f)| f.dest.is_some()) {
+                csv.push_str(&format!(
+                    "{},{},{},{}\n",
+                    csv_field(&f.rel),
+                    csv_field(f.dest_rel()),
+                    f.size,
+                    hashes.get(fi).cloned().flatten().unwrap_or_default()
+                ));
+            }
+            docs.push((format!("{base}_RenameMap.csv"), csv));
+        }
+        if !scan.excluded.is_empty() {
+            let mut csv = String::from("card_path,size_bytes,modified\n");
+            for f in &scan.excluded {
+                let t: DateTime<Local> = f.mtime.into();
+                csv.push_str(&format!("{},{},{}\n", csv_field(&f.rel), f.size, t.format("%Y-%m-%d %H:%M:%S")));
+            }
+            docs.push((format!("{base}_NotCopied.csv"), csv));
+        }
+        for (name, body) in &docs {
+            let _ = fs::write(journal.dir().join(name), body);
+        }
+        for d in job.dests.iter().filter(|d| d.complete()) {
+            let dir = d.spec.root.join(&job.prepared.layout.report_rel);
+            let docs = docs.clone();
+            let res = supervised(self.stall_timeout(), move |b| -> std::io::Result<()> {
+                let _g = b.enter();
+                fs::create_dir_all(&dir)?;
+                for (name, body) in &docs {
+                    write_atomic(&dir.join(name), body.as_bytes(), true)?;
+                }
+                Ok(())
+            });
+            match res {
+                Some(Ok(())) => {}
+                Some(Err(e)) => job.warn(l!("{}: cannot write the file lists ({})", "{}: không ghi được danh sách file ({})", d.spec.volume_name, e)),
+                None => job.warn(l!("{}: drive not responding, file lists not written", "{}: ổ không phản hồi, chưa ghi được danh sách file", d.spec.volume_name)),
+            }
+        }
     }
 
     fn stall_timeout(&self) -> Duration {
@@ -1884,7 +2394,7 @@ impl Engine {
             let algo = job.request.algo;
             let cancel = job.cancel.clone();
             let progress = job.source_progress.clone();
-            let res = crate::util::supervised(self.stall_timeout(), move |b| {
+            let res = supervised(self.stall_timeout(), move |b| {
                 let mut buf = AlignedBuf::new(DEFAULT_CHUNK);
                 transfer::cold_hash_file_tracked(&path, algo, &mut buf, Some(&progress.bytes_read), &cancel, Some(b))
             });
@@ -1910,8 +2420,8 @@ impl Engine {
                 job.error(msg);
                 if let Ok(mut r) = run.lock() {
                     r.source_problem = true;
-                    for d in 0..job.dests.len() {
-                        r.verified[d][fi] = None;
+                    for dest in r.verified.iter_mut() {
+                        dest[fi] = None;
                     }
                 }
             }
@@ -1941,7 +2451,7 @@ impl Engine {
             for (fi, f) in scan.files.iter().enumerate() {
                 match &r.verified[g][fi] {
                     Some((h, t)) => recs.push(FileRecord {
-                        rel: f.rel.clone(),
+                        rel: f.dest_rel().to_string(),
                         size: f.size,
                         mtime: f.mtime,
                         hash: h.clone(),
@@ -1982,7 +2492,7 @@ impl Engine {
         let roll = d.spec.roll_dir.clone();
         let algo = job.request.algo;
         let tool = format!("{TOOL_NAME} {}", self.cfg.tool_version);
-        let sealed = crate::util::supervised(self.stall_timeout(), move |b| -> Result<(PathBuf, Result<Option<PathBuf>, String>), String> {
+        let sealed = supervised(self.stall_timeout(), move |b| -> Result<(PathBuf, Result<Option<PathBuf>, String>), String> {
             let _g = b.enter();
             let mut sorted = dirs.clone();
             sorted.sort_by_key(|(rel, _)| std::cmp::Reverse(rel.matches('/').count()));
@@ -2052,6 +2562,68 @@ impl Engine {
         journal.log(&format!("[{}] COMPLETE: {} files verified, ASC MHL written", d.spec.volume_name, job.files.len()));
     }
 
+    /// Remember the roll in the offload catalog (search, only-new, duplicates,
+    /// day report).
+    fn save_catalog(&self, job: &Job, run: &Mutex<RunState>) {
+        let snap = job.snapshot();
+        let scan = &job.prepared.scan;
+        let hashes = run.lock().map(|r| r.hashes.clone()).unwrap_or_default();
+        let files = scan
+            .files
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| CatalogFile {
+                rel: f.rel.clone(),
+                dest: f.dest.clone(),
+                size: f.size,
+                mtime: f.mtime_secs(),
+                hash: hashes.get(fi).cloned().flatten(),
+            })
+            .collect();
+        let report_dirs = job
+            .dests
+            .iter()
+            .filter(|d| d.complete())
+            .map(|d| d.spec.root.join(&job.prepared.layout.report_rel).display().to_string())
+            .collect();
+        let roll = CatalogRoll {
+            job_id: job.id.clone(),
+            created_at: snap.created_at,
+            finished_at: snap.finished_at,
+            status: snap.phase,
+            meta: job.request.meta.clone(),
+            source_label: snap.source_label.clone(),
+            card_vendor: snap.card_vendor.clone(),
+            fingerprint: scan.fingerprint.clone(),
+            algo: job.request.algo,
+            safe: snap.safe_to_eject,
+            safe_at: snap.safe_to_eject_at,
+            min_copies: job.request.min_copies,
+            dests: snap
+                .dests
+                .iter()
+                .map(|d| CatalogDest {
+                    volume_name: d.volume_name.clone(),
+                    root: d.root.clone(),
+                    roll_dir: d.roll_dir.clone(),
+                    primary: d.tier == Tier::Primary,
+                    complete: d.complete,
+                })
+                .collect(),
+            files,
+            excluded_files: scan.excluded.len(),
+            excluded_bytes: scan.excluded_bytes(),
+            media_issues: snap.media_issues.clone(),
+            errors: snap.errors.clone(),
+            report_path: snap.report_path.clone(),
+            report_dirs,
+        };
+        let data_dir = self.cfg.data_dir.clone();
+        if let Err(e) = self.with_catalog(|c| c.upsert(&data_dir, roll)) {
+            job.warn(l!("Cannot save the offload catalog: {}", "Không lưu được danh mục offload: {}", e));
+        }
+    }
+
     fn dest_fail(&self, job: &Job, g: usize, journal: &Journal, msg: String) {
         let d = &job.dests[g];
         d.progress.set_phase(DestPhase::Failed);
@@ -2067,20 +2639,13 @@ impl Engine {
             .dests
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.spec.tier == Tier::Cascade && !d.info.lock().map(|i| i.complete).unwrap_or(false))
+            .filter(|(_, d)| d.spec.tier == Tier::Cascade && !d.complete())
             .map(|(i, _)| i)
             .collect();
         if cascades.is_empty() {
             return;
         }
-        let source = job
-            .dests
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.spec.tier == Tier::Primary && d.info.lock().map(|i| i.complete).unwrap_or(false))
-            .min_by_key(|(i, d)| (if d.spec.kind == DeviceKind::Ssd { 0 } else { 1 }, *i))
-            .map(|(i, _)| i);
-        let Some(src) = source else {
+        let Some(src) = job.best_copy().filter(|&i| job.dests[i].spec.tier == Tier::Primary) else {
             for &g in &cascades {
                 self.dest_fail(job, g, journal, l!("No verified Tier 1 copy to cascade from", "Không có bản Tier 1 nào đã verify để thác đổ"));
             }
@@ -2161,6 +2726,7 @@ impl Engine {
                             chunk_size: DEFAULT_CHUNK,
                             retry_failed: true,
                             stall_timeout: self.stall_timeout(),
+                            read_dest_names: true,
                         };
                         let out = transfer::run_transfer(&req);
                         for e in out.source_errors.values() {
@@ -2174,6 +2740,7 @@ impl Engine {
                     }
                     drop(permit);
                     self.seal_dest(job, g, run, journal, Process::Transfer, Action::Verified, Some(src_root));
+                    self.ensure_media_checked(job, run, journal);
                     self.update_safe_to_eject(job, run, journal);
                 });
             }
@@ -2182,19 +2749,7 @@ impl Engine {
 
     fn run_report(&self, job: &Arc<Job>, run: &Mutex<RunState>, journal: &Journal) {
         job.set_phase(JobPhase::Reporting, l!("Building the camera report", "Đang tạo báo cáo camera"));
-        let complete: Vec<usize> = job
-            .dests
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.info.lock().map(|i| i.complete).unwrap_or(false))
-            .map(|(i, _)| i)
-            .collect();
-        let Some(&best) = complete
-            .iter()
-            .min_by_key(|&&i| (job.dests[i].spec.tier != Tier::Primary, job.dests[i].spec.kind != DeviceKind::Ssd, i))
-        else {
-            return;
-        };
+        let Some(best) = job.best_copy() else { return };
         let hashes = run.lock().map(|r| r.hashes.clone()).unwrap_or_default();
         let copies: Vec<ReportCopy> = job
             .dests
@@ -2218,9 +2773,15 @@ impl Engine {
                 }
             })
             .collect();
-        let (started, safe_at, issues) = {
+        let (started, safe_at, issues, media_issues, notices) = {
             let st = job.state.lock().expect("state");
-            (st.started_local, st.safe_to_eject_at.map(|t| t.with_timezone(&Local)), st.errors.clone())
+            (
+                st.started_local,
+                st.safe_to_eject_at.map(|t| t.with_timezone(&Local)),
+                st.errors.clone(),
+                st.media_issues.clone(),
+                st.notices.clone(),
+            )
         };
         let total_clips = job.files.iter().filter(|f| report::is_clip(&f.rel)).count();
         job.report_progress.store(0, Ordering::Relaxed);
@@ -2241,6 +2802,9 @@ impl Engine {
             tool: &format!("{TOOL_NAME} {}", self.cfg.tool_version),
             cancel: &job.cancel,
             progress: Some(&job.report_progress),
+            excluded: &job.prepared.scan.excluded,
+            media_issues: &media_issues,
+            notices,
         };
         job.set_text(l!("Building the camera report ({} clips)", "Đang tạo báo cáo ({} clip)", total_clips));
         let (html, pdf, pdf_err) = match report::build(&input, job.request.report_pdf) {
@@ -2255,24 +2819,9 @@ impl Engine {
         }
         let mut first_html = None;
         let mut first_pdf = None;
-        for &g in &complete {
-            let dir = job.dests[g].spec.root.join(&job.prepared.layout.report_rel);
-            let (html, pdf) = (html.clone(), pdf.clone());
-            let res = crate::util::supervised(self.stall_timeout(), move |b| -> std::io::Result<(PathBuf, Option<PathBuf>)> {
-                let _g = b.enter();
-                fs::create_dir_all(&dir)?;
-                let h = dir.join(html.file_name().unwrap_or_default());
-                copy_synced(&html, &h)?;
-                let p = match &pdf {
-                    Some(p) => {
-                        let dst = dir.join(p.file_name().unwrap_or_default());
-                        copy_synced(p, &dst)?;
-                        Some(dst)
-                    }
-                    None => None,
-                };
-                Ok((h, p))
-            });
+        for d in job.dests.iter().filter(|d| d.complete()) {
+            let dir = d.spec.root.join(&job.prepared.layout.report_rel);
+            let res = self.publish_report(dir, &html, pdf.as_deref());
             match res {
                 Some(Ok((h, p))) => {
                     first_html.get_or_insert(h.display().to_string());
@@ -2280,8 +2829,8 @@ impl Engine {
                         first_pdf.get_or_insert(p.display().to_string());
                     }
                 }
-                Some(Err(e)) => job.warn(l!("{}: cannot write the report ({})", "{}: không ghi được báo cáo ({})", job.dests[g].spec.volume_name, e)),
-                None => job.warn(l!("{}: drive not responding, report not written", "{}: ổ không phản hồi, chưa ghi được báo cáo", job.dests[g].spec.volume_name)),
+                Some(Err(e)) => job.warn(l!("{}: cannot write the report ({})", "{}: không ghi được báo cáo ({})", d.spec.volume_name, e)),
+                None => job.warn(l!("{}: drive not responding, report not written", "{}: ổ không phản hồi, chưa ghi được báo cáo", d.spec.volume_name)),
             }
         }
         if let Some(parent) = html.parent() {
@@ -2295,7 +2844,7 @@ impl Engine {
     }
 
     fn finish(&self, job: &Job, run: &Mutex<RunState>, journal: &Journal) {
-        let all_complete = job.dests.iter().all(|d| d.info.lock().map(|i| i.complete).unwrap_or(false));
+        let all_complete = job.dests.iter().all(JobDest::complete);
         let copies = job.complete_devices();
         let source_problem = run.lock().map(|r| r.source_problem).unwrap_or(true);
         let has_errors = job.state.lock().map(|s| !s.errors.is_empty()).unwrap_or(true);
@@ -2312,7 +2861,7 @@ impl Engine {
             (JobPhase::Failed, l!("Failed: no complete copy yet", "Thất bại: chưa có bản sao hoàn chỉnh"))
         };
         for d in &job.dests {
-            if !d.info.lock().map(|i| i.complete).unwrap_or(false) && d.progress.phase() != DestPhase::Failed {
+            if !d.complete() && d.progress.phase() != DestPhase::Failed {
                 d.progress.set_phase(if job.cancelled() { DestPhase::Cancelled } else { DestPhase::Failed });
             }
         }
@@ -2325,6 +2874,7 @@ impl Engine {
         journal.event(&JournalEvent::Finished { status: format!("{phase:?}"), t: Utc::now() });
         journal.log(&format!("END: {phase:?}: {text}"));
         self.record_history(job);
+        self.save_catalog(job, run);
         let _ = journal.write_json("final.json", &job.snapshot());
         match phase {
             JobPhase::Completed => self.notify(Sound::Done, &l!("Done {}", "Xong {}", job.label()), &text),
@@ -2332,6 +2882,27 @@ impl Engine {
             _ => self.notify(Sound::Error, &l!("Problem with {}", "Lỗi {}", job.label()), &text),
         }
     }
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+}
+
+fn filter_reasons(s: &FilterSummary) -> String {
+    let mut parts = Vec::new();
+    if s.proxies > 0 {
+        parts.push(l!("{} proxy", "{} proxy", s.proxies));
+    }
+    if s.media > 0 {
+        parts.push(l!("{} photo/video split", "{} do tách ảnh/video", s.media));
+    }
+    if s.dates > 0 {
+        parts.push(l!("{} outside the dates", "{} ngoài khoảng ngày", s.dates));
+    }
+    if s.already > 0 {
+        parts.push(l!("{} already offloaded", "{} đã chép trước đó", s.already));
+    }
+    parts.join(", ")
 }
 
 /// True if the folder holds anything other than macOS housekeeping files.
@@ -2353,32 +2924,40 @@ fn create_dirs(roll_dir: &Path, dirs: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Scan a card, giving up if it hangs.
+fn scan_with_deadline(source: &Path) -> Result<SourceScan, String> {
+    let src = source.to_path_buf();
+    match run_with_timeout(Duration::from_secs(120), move || scan::scan_source(&src)) {
+        Some(r) => r.map_err(|e| e.to_string()),
+        None => Err(l!("Scanning the card took over 2 minutes; the source may be hung", "Quét thẻ quá 2 phút, ổ nguồn có thể bị treo")),
+    }
+}
+
+/// Before resuming: which verified files are still in place. Everything else
+/// of the unfinished roll folder is cleared so it can be copied again.
+fn recheck_roll(roll_dir: &Path, files: &[SourceFile], verified: &[bool], busy: &Busy) -> Vec<bool> {
+    let mut kept = Vec::with_capacity(files.len());
+    for (fi, (f, &had)) in files.iter().zip(verified).enumerate() {
+        let _g = busy.enter();
+        let (temp, fin) = transfer::dest_paths(roll_dir, f.dest_rel(), fi);
+        let _ = fs::remove_file(&temp);
+        let keep = had && fs::metadata(&fin).map(|m| m.len() == f.size).unwrap_or(false);
+        if !keep && fin.exists() {
+            // Renamed after verification but the journal line was lost in the
+            // crash; it is ours (the roll folder is exclusive).
+            let _ = fs::remove_file(&fin);
+        }
+        kept.push(keep);
+    }
+    let _g = busy.enter();
+    remove_partials(roll_dir);
+    kept
+}
+
 fn remove_partials(root: &Path) {
     for e in walkdir::WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
         if e.file_type().is_file() && e.file_name().to_string_lossy().ends_with(PARTIAL_SUFFIX) {
             let _ = fs::remove_file(e.path());
         }
-    }
-}
-
-fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
-    let tmp = to.with_file_name(format!(".{}.tmp", to.file_name().and_then(|n| n.to_str()).unwrap_or("report")));
-    fs::copy(from, &tmp)?;
-    if let Ok(f) = fs::File::open(&tmp) {
-        let _ = crate::darwin_io::full_fsync(&f);
-    }
-    fs::rename(&tmp, to)
-}
-
-pub fn human_bytes(b: u64) -> String {
-    let f = b as f64;
-    if f >= 1e12 {
-        format!("{:.2} TB", f / 1e12)
-    } else if f >= 1e9 {
-        format!("{:.2} GB", f / 1e9)
-    } else if f >= 1e6 {
-        format!("{:.1} MB", f / 1e6)
-    } else {
-        format!("{:.0} KB", f / 1e3)
     }
 }

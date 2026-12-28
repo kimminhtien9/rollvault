@@ -40,6 +40,7 @@ fn run_with(
         chunk_size: DEFAULT_CHUNK,
         retry_failed: true,
         stall_timeout: stall,
+        read_dest_names: false,
     };
     let out = run_transfer(&req);
     (scan, out)

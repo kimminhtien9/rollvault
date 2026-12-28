@@ -163,7 +163,7 @@ pub struct VolumeCache {
 impl VolumeCache {
     /// Card-vendor detection with a deadline. Returns (vendor, responsive).
     /// A probe that hangs is never started twice for the same mount.
-    fn probe_card(&self, mount: &str, refresh: bool) -> (Option<String>, bool) {
+    fn probe_card(&self, mount: &str) -> (Option<String>, bool) {
         {
             let mut probes = match self.probes.lock() {
                 Ok(p) => p,
@@ -173,7 +173,7 @@ impl VolumeCache {
             if st.pending {
                 return (None, false);
             }
-            if !refresh && let Some(v) = &st.vendor {
+            if let Some(v) = &st.vendor {
                 return (v.clone(), true);
             }
             st.pending = true;
@@ -215,9 +215,14 @@ impl VolumeCache {
         info
     }
 
+    /// Drop cached answers (a drive was plugged or unplugged). Probes that
+    /// are still hanging are kept so they are not started twice.
     pub fn forget(&self) {
         if let Ok(mut m) = self.disks.lock() {
             m.clear();
+        }
+        if let Ok(mut p) = self.probes.lock() {
+            p.retain(|_, s| s.pending);
         }
     }
 
@@ -246,7 +251,7 @@ impl VolumeCache {
             .map(|(m, info)| {
                 let mut v = build_info(m, info.as_ref());
                 if card_candidate(&v) {
-                    let (vendor, ok) = self.probe_card(&m.mount_point, false);
+                    let (vendor, ok) = self.probe_card(&m.mount_point);
                     v.unresponsive = !ok;
                     apply_vendor(&mut v, vendor);
                 }
@@ -344,6 +349,9 @@ fn build_info(m: &FsStat, info: Option<&DiskInfo>) -> VolumeInfo {
 
 /// Unmount and eject a volume (and its whole disk, e.g. an SD card).
 pub fn eject(mount_point: &str) -> Result<(), String> {
+    if !mount_point.starts_with('/') {
+        return Err(l!("Not a full path: {}", "Không phải đường dẫn đầy đủ: {}", mount_point));
+    }
     let out = output_with_timeout(
         Command::new("/usr/sbin/diskutil").args(["eject", mount_point]),
         Duration::from_secs(60),

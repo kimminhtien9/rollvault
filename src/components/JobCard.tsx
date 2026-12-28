@@ -5,6 +5,7 @@ import {
   Eject,
   ExternalLink,
   FileDown,
+  FileWarning,
   FileText,
   FolderOpen,
   Loader,
@@ -17,7 +18,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import type { DestSnapshot, JobPhase, JobSnapshot } from "../types";
-import { isActive } from "../types";
+import { isActive, readsCard } from "../types";
 import { bytes, clock, duration, speed } from "../lib/format";
 import { KIND_LABEL } from "../lib/settings";
 import { useI18n } from "../i18n";
@@ -31,14 +32,16 @@ function phaseTone(p: JobPhase): "good" | "warn" | "bad" | "info" | "cascade" {
   return "info";
 }
 
-function PhaseIcon({ p }: { p: JobPhase }) {
+function PhaseIcon(props: { p: JobPhase }) {
+  const { p } = props;
   if (isActive(p)) return <Loader size={11} className="animate-spin" aria-hidden="true" />;
   if (p === "completed") return <CircleCheckBig size={11} aria-hidden="true" />;
   if (p === "failed") return <CircleX size={11} aria-hidden="true" />;
   return <TriangleAlert size={11} aria-hidden="true" />;
 }
 
-function DestLine({ d, active }: { d: DestSnapshot; active: boolean }) {
+function DestLine(props: { d: DestSnapshot; active: boolean }) {
+  const { d, active } = props;
   const { t } = useI18n();
   const need = Math.max(1, d.need_bytes);
   const total = Math.max(1, d.total_bytes);
@@ -118,7 +121,8 @@ export function JobCard(props: {
   const j = props.job;
   const active = isActive(j.phase);
   const [showErrors, setShowErrors] = useState(false);
-  const readingCard = ["scanning", "copying", "source_verify", "waiting_device", "queued"].includes(j.phase);
+  const [showNotes, setShowNotes] = useState(false);
+  const readingCard = readsCard(j.phase);
   const firstComplete = j.dests.find((d) => d.complete) ?? j.dests[0];
   const border = j.safe_to_eject && !j.card_ejected ? "border-good/60" : j.phase === "failed" ? "border-bad/50" : "border-line";
 
@@ -160,6 +164,7 @@ export function JobCard(props: {
                 {t.safeDetail(j.verified_copies, clock(j.safe_to_eject_at))}
                 {active ? t.safeStillRunning : ""}
               </div>
+              {j.excluded_files > 0 && <div className="text-[12px] font-semibold text-warn-ink">{t.safePartial(j.excluded_files)}</div>}
             </div>
             {!j.card_ejected && !readingCard && (
               <Button variant="good" size="sm" onClick={props.onEject}>
@@ -177,6 +182,22 @@ export function JobCard(props: {
           )
         )}
       </div>
+
+      {j.media_issues.length > 0 && (
+        <div role="alert" className="border-b border-bad/40 bg-bad-soft px-4 py-2.5">
+          <div className="flex items-center gap-2 text-[13.5px] font-bold tracking-wide text-bad-ink">
+            <FileWarning size={18} className="shrink-0" aria-hidden="true" /> {t.damagedTitle(j.media_issues.length)}
+          </div>
+          <div className="mt-0.5 text-[12px] text-bad-ink/90">{t.damagedHint}</div>
+          <ul className="selectable mt-1 space-y-0.5 font-mono text-[11.5px] text-bad-ink">
+            {j.media_issues.slice(0, 8).map((i) => (
+              <li key={i.rel} title={i.rel}>
+                {i.dest_rel.split("/").pop()}: {i.detail}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="px-4 pt-1 pb-1">
         <div className="flex items-center gap-4 border-b border-line py-2 text-[12px]">
@@ -202,6 +223,18 @@ export function JobCard(props: {
             <CircleX size={13} aria-hidden="true" /> {t.errorsCount(j.errors.length)} <span aria-hidden="true">{showErrors ? "▾" : "▸"}</span>
           </button>
         )}
+        {j.warnings.length > 0 && (
+          <button
+            type="button"
+            aria-expanded={showNotes}
+            onClick={() => setShowNotes((v) => !v)}
+            className="flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[12px] font-semibold text-warn-ink hover:bg-raised"
+          >
+            <TriangleAlert size={13} aria-hidden="true" /> {t.warningsCount(j.warnings.length)} <span aria-hidden="true">{showNotes ? "▾" : "▸"}</span>
+          </button>
+        )}
+        {j.excluded_files > 0 && <Pill tone="warn">{t.partialChip(j.excluded_files)}</Pill>}
+        {j.renamed_files > 0 && <Pill tone="info">{t.renamedChip(j.renamed_files)}</Pill>}
         <span className="flex-1" />
         {firstComplete && (
           <Button size="sm" variant="ghost" onClick={() => props.onReveal(firstComplete.roll_dir)}>
@@ -241,6 +274,13 @@ export function JobCard(props: {
           </>
         )}
       </footer>
+      {showNotes && j.warnings.length > 0 && (
+        <ul className="selectable max-h-44 space-y-1 overflow-y-auto border-t border-line px-4 py-2 text-[12px] text-warn-ink">
+          {j.warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      )}
       {showErrors && j.errors.length > 0 && (
         <ul className="selectable max-h-44 space-y-1 overflow-y-auto border-t border-line px-4 py-2 font-mono text-[11.5px] text-bad-ink">
           {j.errors.map((e) => (

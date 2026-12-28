@@ -174,6 +174,9 @@ pub struct TransferRequest {
     pub chunk_size: usize,
     pub retry_failed: bool,
     pub stall_timeout: Duration,
+    /// Read each file at its destination name under `source_root` (cascade
+    /// from a Tier 1 copy) instead of its card path.
+    pub read_dest_names: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -633,9 +636,9 @@ fn writer_loop(ctx: &Ctx, d: usize, vtx: Sender<VMsg>) -> Option<String> {
                     continue;
                 }
                 let rel = &ctx.req.files[fi].rel;
-                let (temp, fin) = dest_paths(&dest.roll_dir, rel, fi);
+                let (temp, fin) = dest_paths(&dest.roll_dir, ctx.req.files[fi].dest_rel(), fi);
                 dest.progress.set_phase(DestPhase::Copying);
-                dest.progress.set_current(rel);
+                dest.progress.set_current(ctx.req.files[fi].dest_rel());
                 let opened = {
                     let _g = busy.enter();
                     open_dest(ctx, &temp, d, rel)
@@ -756,7 +759,7 @@ fn verify_one(ctx: &Ctx, d: usize, msg: VMsg, buf: &mut AlignedBuf, res: &mut Ve
     }
     let src = &req.files[fi];
     dest.progress.set_phase(DestPhase::Verifying);
-    dest.progress.set_current(&src.rel);
+    dest.progress.set_current(src.dest_rel());
 
     let fail = |res: &mut VerifyResult, reason: String| {
         remove(&temp);
@@ -859,7 +862,9 @@ fn reader_loop(ctx: &Ctx, htx: Sender<HMsg>) -> ReaderResult {
         if let Ok(mut c) = req.source_progress.current.lock() {
             c.clone_from(&src.rel);
         }
-        let path = req.source_root.join(&src.rel);
+        // A cascade reads the verified Tier 1 copy, where files already have
+        // their destination names.
+        let path = req.source_root.join(if req.read_dest_names { src.dest_rel() } else { &src.rel });
         let opened = {
             let _g = busy.enter();
             File::open(&path).and_then(|f| darwin_io::set_nocache(&f).map(|_| f))
@@ -871,6 +876,7 @@ fn reader_loop(ctx: &Ctx, htx: Sender<HMsg>) -> ReaderResult {
                 req.listener.source_error(fi, &msg);
                 out.errors.insert(fi, msg);
                 ctx.board.set(fi, None);
+                let _g = busy.enter();
                 if !req.source_root.exists() {
                     out.source_lost = true;
                     break;
@@ -972,6 +978,7 @@ fn reader_loop(ctx: &Ctx, htx: Sender<HMsg>) -> ReaderResult {
                 }
                 req.listener.source_error(fi, &msg);
                 out.errors.insert(fi, msg);
+                let _g = busy.enter();
                 if !req.source_root.exists() {
                     out.source_lost = true;
                     break;
@@ -1200,7 +1207,7 @@ pub fn prepare_dest_tree(roll_dir: &Path, files: &[SourceFile], work: &[Vec<usiz
         if !wanted.contains(&d) {
             continue;
         }
-        if let Some(parent) = Path::new(&files[fi].rel).parent()
+        if let Some(parent) = Path::new(files[fi].dest_rel()).parent()
             && !parent.as_os_str().is_empty()
             && made.insert(parent.to_path_buf())
         {

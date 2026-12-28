@@ -37,6 +37,53 @@ export interface RollMeta {
   dit_name: string;
 }
 
+export type MediaFilter = "all" | "video" | "photo";
+export type FolderLayout = "keep" | "flat";
+
+export interface FileFilter {
+  skip_proxies: boolean;
+  media: MediaFilter;
+  only_new: boolean;
+  /** YYYYMMDD, empty = open */
+  date_from: string;
+  date_to: string;
+}
+
+export interface NamingRule {
+  layout: FolderLayout;
+  /** e.g. "{roll}_{orig}"; empty keeps camera names */
+  template: string;
+}
+
+export interface FilterSummary {
+  proxies: number;
+  media: number;
+  dates: number;
+  already: number;
+}
+
+export interface RenamePreview {
+  from: string;
+  to: string;
+}
+
+export type IssueKind = "empty" | "no_index" | "truncated" | "not_container" | "leftover";
+
+export interface MediaIssue {
+  rel: string;
+  dest_rel: string;
+  kind: IssueKind;
+  detail: string;
+}
+
+export interface Overlap {
+  job_id: string;
+  camera_id: string;
+  roll_id: string;
+  created_at: string;
+  clips: number;
+}
+
 export interface DestRequest {
   root: string;
   tier: Tier;
@@ -57,6 +104,8 @@ export interface JobRequest {
   branding: { company: string; logo_data_uri: string | null };
   location: string;
   confirm_repeat_card: boolean;
+  filter: FileFilter;
+  naming: NamingRule;
 }
 
 export interface DestCheck {
@@ -96,6 +145,15 @@ export interface Preflight {
     finished_at: string | null;
   } | null;
   needs_confirmation: boolean;
+  card_file_count: number;
+  card_bytes: number;
+  excluded_count: number;
+  excluded_bytes: number;
+  filter_summary: FilterSummary;
+  renamed_count: number;
+  rename_preview: RenamePreview[];
+  media_issues: MediaIssue[];
+  overlaps: Overlap[];
 }
 
 export type DestPhase = "queued" | "waiting_device" | "copying" | "verifying" | "done" | "failed" | "cancelled";
@@ -168,6 +226,10 @@ export interface JobSnapshot {
   resumable: boolean;
   card_ejected: boolean;
   algo: Algo;
+  excluded_files: number;
+  excluded_bytes: number;
+  renamed_files: number;
+  media_issues: MediaIssue[];
 }
 
 export interface HistoryEntry {
@@ -185,6 +247,46 @@ export interface HistoryEntry {
   report_path: string | null;
   safe_to_eject: boolean;
   errors: string[];
+  excluded_files: number;
+  renamed_files: number;
+  media_issues: number;
+}
+
+export interface ClipHit {
+  name: string;
+  rel: string;
+  dest_rel: string;
+  size: number;
+  mtime: number;
+  hash: string | null;
+  job_id: string;
+  meta: RollMeta;
+  created_at: string;
+  safe: boolean;
+  copies: { volume_name: string; roll_dir: string; path: string; complete: boolean; online: boolean }[];
+}
+
+export interface ReportDay {
+  project: string;
+  shoot_date: string;
+  rolls: number;
+}
+
+export interface DayReportOut {
+  html: string;
+  pdf: string | null;
+  written: string[];
+  warnings: string[];
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  newer: boolean;
+  url: string;
+  notes: string;
+  /** SHA-256 of the DMG, to compare after downloading ("" when absent). */
+  sha256: string;
 }
 
 export interface AppInfo {
@@ -231,6 +333,13 @@ export const ACTIVE_PHASES: JobPhase[] = [
   "cascading",
   "reporting",
 ];
+
+/** Phases in which a job may still read the card. */
+const CARD_PHASES: JobPhase[] = ["queued", "scanning", "waiting_device", "copying", "source_verify"];
+
+export function readsCard(p: JobPhase): boolean {
+  return CARD_PHASES.includes(p);
+}
 
 export function isActive(p: JobPhase): boolean {
   return ACTIVE_PHASES.includes(p);

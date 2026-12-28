@@ -19,7 +19,7 @@ DIT offload / read-back verify / ASC MHL / camera reports. macOS-only desktop ap
 - Layout: see README "Project layout". Design tokens: `design-system/rollvault/MASTER.md`. `IMPLEMENTATION.md` = stale design notes (VN), code wins.
 
 ## Code rules
-1. **Errors are `Result<T, String>`** with a user-facing message — no custom error enums (thiserror unused). Engine messages are built with the `l!("English {}", "Tiếng Việt {}", arg)` macro (`core/l10n.rs`); never hardcode a user-visible English string in the engine.
+1. **Errors are `Result<T, String>`** with a user-facing message — no custom error enums. Engine messages are built with the `l!("English {}", "Tiếng Việt {}", arg)` macro (`core/l10n.rs`); never hardcode a user-visible English string in the engine.
 2. **Every `#[tauri::command]` is `async` and returns `Result<_, String>`**; anything touching a disk goes through `off_main(…)` / `spawn_blocking` (Tauri runs sync commands on the UI thread).
 3. **All blocking I/O is time-boxed**: wrap in `util::run_with_timeout`, `util::output_with_timeout`, or `util::supervised` (stall watchdog) — a yanked card or hung NAS must never block a thread forever.
 4. **IPC contract is manual and mirrored**: a new command needs a Rust command fn + an entry in `src/api.ts` (`api.*`) + a hand-written interface in `src/types.ts` (snake_case fields, matching serde). Mock it in `src/mock.ts` so `npm run dev` still works.

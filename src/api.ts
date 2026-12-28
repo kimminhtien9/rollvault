@@ -1,6 +1,19 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { mockInvoke } from "./mock";
-import type { AppInfo, HistoryEntry, JobRequest, JobSnapshot, Preflight, RollMeta, VerifySnapshot, VolumeInfo } from "./types";
+import type {
+  AppInfo,
+  ClipHit,
+  DayReportOut,
+  HistoryEntry,
+  JobRequest,
+  JobSnapshot,
+  Preflight,
+  ReportDay,
+  RollMeta,
+  UpdateInfo,
+  VerifySnapshot,
+  VolumeInfo,
+} from "./types";
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -34,6 +47,13 @@ export const api = {
   verifyTasks: () => invoke<VerifySnapshot[]>("verify_tasks"),
   cancelVerify: (id: string) => invoke<void>("cancel_verify", { id }),
   dismissVerify: (id: string) => invoke<void>("dismiss_verify", { id }),
+  searchClips: (query: string) => invoke<ClipHit[]>("search_clips", { query }),
+  reportDays: () => invoke<ReportDay[]>("report_days"),
+  buildDayReport: (project: string, shootDate: string, pdf: boolean) => invoke<DayReportOut>("build_day_report", { project, shootDate, pdf }),
+  readJsonFile: (path: string) => invoke<string>("read_json_file", { path }),
+  writeJsonFile: (path: string, contents: string) => invoke<void>("write_json_file", { path, contents }),
+  checkUpdate: (url: string) => invoke<UpdateInfo>("check_update", { url }),
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
 };
 
 /** Tauri rejects with whatever the command returned as its error value. */

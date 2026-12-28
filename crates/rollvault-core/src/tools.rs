@@ -2,7 +2,7 @@
 //! PATH, so Homebrew locations are probed explicitly), headless-Chrome PDF
 //! export, sleep prevention, sounds and notifications.
 
-use crate::util::output_with_timeout;
+use crate::util::{output_with_timeout, run_with_timeout};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,11 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         }
     }
     let mut dirs: Vec<PathBuf> = TOOL_DIRS.iter().map(PathBuf::from).collect();
+    // Per-user installs on Macs without Homebrew (static builds).
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".local/bin"));
+        dirs.push(PathBuf::from(&home).join("bin"));
+    }
     if let Ok(path) = std::env::var("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
@@ -151,18 +156,23 @@ pub enum Sound {
     Error,
 }
 
+/// Run a helper without waiting for it. Its thread reaps the process (no
+/// zombies) and kills it if it hangs.
+fn run_in_background(mut cmd: Command) {
+    std::thread::spawn(move || {
+        let _ = output_with_timeout(&mut cmd, Duration::from_secs(30));
+    });
+}
+
 pub fn play_sound(s: Sound) {
     let file = match s {
         Sound::SafeToEject => "/System/Library/Sounds/Glass.aiff",
         Sound::Done => "/System/Library/Sounds/Hero.aiff",
         Sound::Error => "/System/Library/Sounds/Basso.aiff",
     };
-    let _ = Command::new("/usr/bin/afplay")
-        .arg(file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new("/usr/bin/afplay");
+    cmd.arg(file);
+    run_in_background(cmd);
 }
 
 fn applescript_string(s: &str) -> String {
@@ -175,22 +185,58 @@ pub fn notify(title: &str, body: &str) {
         applescript_string(body),
         applescript_string(title)
     );
-    let _ = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args(["-e", &script]);
+    run_in_background(cmd);
 }
 
 pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
-    Command::new("/usr/bin/open").arg("-R").arg(path).status().map_err(|e| e.to_string())?;
-    Ok(())
+    let p = path.to_path_buf();
+    let target = run_with_timeout(OPEN_TIMEOUT, move || if p.exists() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) })
+        .ok_or_else(|| l!("The drive is not responding", "Ổ không phản hồi"))?;
+    run_open(Command::new("/usr/bin/open").arg("-R").arg(absolute(&target)?))
+}
+
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `open` would read a path starting with `-` as an option.
+fn absolute(path: &Path) -> Result<&Path, String> {
+    if path.is_absolute() { Ok(path) } else { Err(l!("Not a full path: {}", "Không phải đường dẫn đầy đủ: {}", path.display())) }
+}
+
+fn run_open(cmd: &mut Command) -> Result<(), String> {
+    let out = output_with_timeout(cmd, OPEN_TIMEOUT).map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(l!("macOS could not open it: {}", "macOS không mở được: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// Only reports and plain folders: `open` launches apps and scripts, and the
+/// paths come from files on drives that travel between machines.
+fn is_openable(path: &Path) -> bool {
+    if path.is_dir() {
+        let app = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        return !app && !path.join("Contents").exists();
+    }
+    path.is_file() && matches!(crate::scan::ext_lower(&path.to_string_lossy()).as_str(), "html" | "htm" | "pdf")
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
-    Command::new("/usr/bin/open").arg(path).status().map_err(|e| e.to_string())?;
-    Ok(())
+    let p = absolute(path)?.to_path_buf();
+    match run_with_timeout(OPEN_TIMEOUT, move || is_openable(&p)) {
+        Some(true) => run_open(Command::new("/usr/bin/open").arg(path)),
+        Some(false) => Err(l!("Report or folder not found: {}", "Không tìm thấy báo cáo hoặc thư mục: {}", path.display())),
+        None => Err(l!("The drive is not responding", "Ổ không phản hồi")),
+    }
+}
+
+/// Open an https link in the default browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(l!("Only https:// links can be opened", "Chỉ mở được link https://"));
+    }
+    run_open(Command::new("/usr/bin/open").arg(url))
 }
 
 pub fn username() -> String {
@@ -205,6 +251,26 @@ mod tests {
     fn file_urls_are_escaped() {
         assert_eq!(file_url(Path::new("/Volumes/SSD 1TB/a b.html")), "file:///Volumes/SSD%201TB/a%20b.html");
         assert_eq!(file_url(Path::new("/tmp/Tết.html")), "file:///tmp/T%C3%A1%BA%BFt.html".replace("%C3%A1%BA%BF", "%E1%BA%BF"));
+    }
+
+    #[test]
+    fn only_reports_and_plain_folders_open() {
+        let d = tempfile::tempdir().unwrap();
+        let file = |n: &str| {
+            let p = d.path().join(n);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        assert!(is_openable(&file("r.html")) && is_openable(&file("R.PDF")) && is_openable(d.path()));
+        assert!(!is_openable(&file("run.command")) && !is_openable(&d.path().join("missing.html")));
+        let app = d.path().join("X.app");
+        std::fs::create_dir(&app).unwrap();
+        assert!(!is_openable(&app));
+        let bundle = d.path().join("X.workflow");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        assert!(!is_openable(&bundle));
+        assert!(open_path(Path::new("-a")).is_err());
+        assert!(open_url("http://example.com").is_err() && open_url("file:///etc/hosts").is_err());
     }
 
     #[test]
